@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 from threading import Event
+import time
 
 import pytest
 
@@ -36,6 +37,38 @@ def idle(app):
     state = wait_for(app, lambda s: not s['busy'] and s['phase'] in ('idle', 'error'))
     assert state['error'] is None, state['error']
     return state
+
+
+def test_bounded_analysis_waits_between_roots_without_a_pending_read(tmp_path):
+    config = profile(tmp_path / 'gtp.cfg', 'hex', gumbel=True, maxVisits=5)
+    with App(lambda: catalog_for(config, 'hex')) as app:
+        submit(app, 'new', model='model', mode='manual')
+        before = idle(app)
+        with pytest.raises(ValueError, match='Gumbel requires a finite'):
+            submit(app, 'apply', model='model', mode='play', budget_type='time', budget_value=1, ponder=False)
+        assert app.snapshot() == before
+        engine = app.session.engine
+        engine.timeout = .5
+        submit(app, 'analyze')
+        for ply in (0, 1):
+            if ply:
+                submit(app, 'play', move='C3')
+            done = wait_for(app, lambda s: s['phase'] in ('analyzed', 'error'))
+            assert not done['error'] and done['analysis_enabled'] and not done['busy']
+            assert done['analysis']['ply'] == ply and done['analysis']['status'] == 'complete'
+            assert done['analysis']['report']['rootInfo']['visits'] == 5
+            assert engine.active_id is None
+            time.sleep(.6)
+            assert app.snapshot() == done and engine.analysis() == done['analysis']['report']
+        submit(app, 'refresh')
+        assert wait_for(app, lambda s: s['phase'] == 'analyzed')['analysis'] == done['analysis']
+        submit(app, 'stop')
+        assert idle(app)['analysis'] == done['analysis']
+        submit(app, 'apply', model='model', mode='play', human='W', rules='hex',
+               budget_type='time', budget_value=1, ponder=False,
+               parameters=dict(rootSearchAlgorithm='puct', nonrootSearchAlgorithm='puct',
+                               maxVisits=2**50, maxPlayouts=2**50, maxTime=1))
+        assert idle(app)['parameters']['maxTime'] == 1
 
 
 def analyzed(app):
