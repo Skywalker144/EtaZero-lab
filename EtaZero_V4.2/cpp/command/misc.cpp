@@ -623,9 +623,18 @@ int MainCmds::selfplaysurprisedump(const vector<string>& args) {
   const int numGameThreads = cfg.getInt("numGameThreads",1,16384);
   const string gameSeedBase = Global::uint64ToHexString(seedRand.nextUInt64());
 
-  const SearchParams baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
   const bool isDistributed = false;
-  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+  SearchParams baseParams;
+  PlaySettings playSettings;
+  try {
+    baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
+    playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+    playSettings.validateSelfplayBudget(baseParams);
+  }
+  catch(const IOError& error) {
+    cerr << "Invalid selfplay configuration: " << error.what() << endl;
+    return 1;
+  }
   if(reanalyzeAll) {
     //Reanalyze every cheap-search position, so that every cheap-search row records both the cheap search's
     //surprise stats (the ones that would drive reanalysis selection, preserved as origPolicySurprise and
