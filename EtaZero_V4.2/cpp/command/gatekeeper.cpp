@@ -82,6 +82,7 @@ namespace {
   public:
     NetAndStuff(
       ConfigParser& cfg,
+      const SearchParams& baseParams,
       const string& nameB,
       const string& nameC,
       const string& tModelFile,
@@ -106,8 +107,6 @@ namespace {
        sgfOut(sOut),
        terminated(false)
     {
-      SearchParams baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
-
       noResultUtilityForWhite = baseParams.noResultUtilityForWhite;
 
       //Initialize object for randomly pairing bots. Actually since this is only selfplay, this only
@@ -330,6 +329,15 @@ int MainCmds::gatekeeper(const vector<string>& args) {
   const string gameSeedBase = Global::uint64ToHexString(seedRand.nextUInt64());
   const bool useMuZero = cfg.contains("useMuZero") && cfg.getBool("useMuZero");
 
+  // Check the search settings before polling for candidates or loading networks.
+  SearchParams baseParams;
+  try {
+    baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
+  }
+  catch(const ConfigParsingError& error) {
+    cerr << error.what() << endl;
+    return 1;
+  }
   PlaySettings playSettings = PlaySettings::loadForGatekeeper(cfg);
   GameRunner* gameRunner = new GameRunner(cfg, playSettings, logger);
   const int minBoardXSizeUsed = gameRunner->getGameInitializer()->getMinBoardXSize();
@@ -376,7 +384,7 @@ int MainCmds::gatekeeper(const vector<string>& args) {
 
   auto loadLatestNeuralNet =
     [&testModelsDir,&rejectedModelsDir,&acceptedModelsDir,&sgfOutputDir,&logger,&cfg,numGameThreads,noAutoRejectOldModels,
-     requiredCandidateWinProp,useMuZero,&gameRunner,&resultFile,
+     requiredCandidateWinProp,useMuZero,&gameRunner,&resultFile,&baseParams,
      minBoardXSizeUsed,maxBoardXSizeUsed,minBoardYSizeUsed,maxBoardYSizeUsed]() -> NetAndStuff* {
     Rand rand;
 
@@ -452,6 +460,7 @@ int MainCmds::gatekeeper(const vector<string>& args) {
     }
     NetAndStuff* newNet = new NetAndStuff(
       cfg,
+      baseParams,
       acceptedModelName,
       testModelName,
       testModelFile,
