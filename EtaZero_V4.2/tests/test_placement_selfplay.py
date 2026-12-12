@@ -23,6 +23,42 @@ def selfplay_config(path, game, max_moves):
     return path
 
 
+@pytest.mark.parametrize('overrides,invalid_key', [
+    ('maxVisits=0', 'maxVisits'),
+    ('maxPlayouts=0', 'maxPlayouts'),
+    ('maxVisits=1', 'maxVisits'),
+    ('maxPlayouts=1', 'maxPlayouts'),
+    ('cheapSearchProb=0.1,cheapSearchVisits=1,cheapSearchTargetWeight=0', 'cheapSearchVisits'),
+    ('reduceVisits=true,reducedVisitsMin=1', 'reducedVisitsMin'),
+    ('reduceVisits=true,reduceVisitsThresholdLookback=0', 'reduceVisitsThresholdLookback'),
+    ('reduceVisits=false,reduceVisitsThresholdLookback=-1', None),
+    ('maxVisits=2,maxPlayouts=2,cheapSearchVisits=1,reducedVisitsMin=1,reduceVisitsThresholdLookback=0', None),
+    ('reduceVisits=true,reducedVisitsMin=2,reduceVisitsThresholdLookback=1', None),
+    ('maxVisits=1,rootSearchAlgorithm=gumbel,nonrootSearchAlgorithm=puct,useGraphSearch=false', None),
+])
+def test_native_selfplay_policy_budget_validation(tmp_path, overrides, invalid_key):
+    cfg = selfplay_config(tmp_path / 'selfplay.cfg', 'renju', 5)
+    result = subprocess.run([ROOT / 'build/katago', 'selfplay', '-config', cfg,
+        '-override-config', overrides, '-models-dir', tmp_path / 'models',
+        '-output-dir', tmp_path / 'data', '-max-games-total', '1'],
+        text=True, capture_output=True, timeout=60)
+    if invalid_key:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert 'Invalid selfplay configuration' in result.stderr and invalid_key in result.stderr
+        assert 'Failed test assert' not in result.stdout + result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert list((tmp_path / 'data/random/tdata').glob('*.npz'))
+
+
+def test_surprise_dump_rejects_invalid_budget_before_loading_model(tmp_path):
+    cfg = selfplay_config(tmp_path / 'selfplay.cfg', 'renju', 5)
+    result = subprocess.run([ROOT / 'build/katago', 'selfplaysurprisedump', '-config', cfg,
+        '-override-config', 'maxVisits=1', '-model', tmp_path / 'missing.bin', '-num-games', '1',
+        '-output', tmp_path / 'surprise.csv'], text=True, capture_output=True, timeout=30)
+    assert result.returncode == 1 and 'PUCT selfplay requires maxVisits' in result.stderr
+
+
 @pytest.mark.parametrize('game', ['freestyle', 'standard', 'renju', 'hex'])
 @pytest.mark.parametrize('max_moves', [5, 100])
 def test_native_selfplay_terminals_and_truncation(tmp_path, game, max_moves):
