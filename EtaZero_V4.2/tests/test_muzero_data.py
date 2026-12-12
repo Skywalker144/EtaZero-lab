@@ -37,6 +37,72 @@ def files(path, case):
     return sorted((path / str(case) / 'mu').glob('*.npz'))
 
 
+def side_source(raw_data, tmp_path, *, zero_weights=True):
+    # Keep the original trajectories, but select only sampled side roots.
+    data = next(d for d in map(load, files(raw_data, 3)) if np.any(d['muZeroRootNC'][:, 1] == -1))
+    rows = np.resize(np.flatnonzero(data['muZeroRootNC'][:, 1] == -1), 16)
+    for key in data:
+        if key == 'muZeroRootNC' or not key.startswith('muZero'):
+            data[key] = data[key][rows]
+    if zero_weights:
+        data['muZeroWeights'].fill(0)
+    source = tmp_path / 'side'
+    source.mkdir()
+    np.savez(source / 'side.npz', **data)
+    return source
+
+
+@pytest.mark.parametrize('zero_weights', [True, False])
+def test_side_only_mean_depends_on_roots_in_every_shard(raw_data, tmp_path, zero_weights):
+    side = side_source(raw_data, tmp_path, zero_weights=zero_weights) / 'side.npz'
+    assert replay_weight_mean([side]) is None
+    data = load(side)
+    other = tmp_path / 'other.npz'
+    data['muZeroRootNC'][0, 1] = 0
+    np.savez(other, **data)
+    for paths in ([side, other], [other, side]):
+        if zero_weights:
+            with pytest.raises(ValueError, match='positive main-position weight'):
+                replay_weight_mean(paths)
+        else:
+            assert replay_weight_mean(paths) == replay_weight_mean([other]) > 0
+    for invalid in (-2, len(data['muZeroWeights'])):
+        data['muZeroRootNC'][0, 1] = invalid
+        np.savez(other, **data)
+        with pytest.raises(ValueError, match='absent main position'):
+            replay_weight_mean([other])
+    with pytest.raises(ValueError, match='no roots'):
+        replay_weight_mean([])
+
+
+def test_null_mean_requires_inactive_future_steps(raw_data, tmp_path):
+    source = side_source(raw_data, tmp_path)
+    output = shuffle_source(source, tmp_path, steps=2, rows_per_file=1000, files_per_bucket=1)
+    assert json.loads(output.with_suffix('.json').read_text())['muzero_weight_mean'] is None
+    paths = sorted(output.glob('*.npz'))
+    config = make_model('renju', pos_len=5).prediction.config
+    rng = np.random.default_rng(9)
+    batches = list(read_npz_muzero_data(paths, 4, 5, 'cpu', config, unroll_steps=2, mean_weight=None, rng=rng))
+    assert len(batches) == 4
+    assert all(active[:, 0].all() and not active[:, 1:].any() for _, _, _, active in batches)
+    view = load(paths[0])
+    for bad in (0, -1, float('nan'), float('inf')):
+        with pytest.raises(ValueError, match='positive and finite'):
+            prepare_batch(view, bad, rng, config, 'cpu')
+    for kind in (REAL, TERMINAL, TRUNCATED):
+        view['muZeroStepKind'][0, 1] = kind
+        with pytest.raises(ValueError, match='active future steps'):
+            prepare_batch(view, None, rng, config, 'cpu')
+    for row in (0, -1):
+        invalid = load(paths[0])
+        invalid['muZeroStepKind'][row, 1] = REAL
+        path = tmp_path / 'invalid.npz'
+        np.savez(path, **invalid)
+        with pytest.raises(ValueError, match='active future steps'):
+            list(read_npz_muzero_data([path], 6, 5, 'cpu', config, unroll_steps=2,
+                                      mean_weight=None, rng=rng, skip_batches=1))
+
+
 def combined_view(path, case, steps):
     views = [expand_training_rows(load(p), steps) for p in files(path, case)]
     return {key: np.concatenate([view[key] for view in views]) for key in views[0]}
