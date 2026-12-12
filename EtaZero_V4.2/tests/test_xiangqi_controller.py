@@ -205,13 +205,17 @@ def test_xiangqi_second_round_consumes_published_model(tmp_path, algorithm, weig
 
 
 def check_xiangqi_two_rounds(tmp_path, algorithm, weights, canvas, *, binary=None, backend_config=None):
-    config = controller_config(tmp_path, algorithm=algorithm, publish_weights=weights, canvas=canvas)
+    # A two-batch grant can round to a single batch at a file boundary. Allow
+    # enough room for Lookahead to sync and publish SWA before round two.
+    config = controller_config(tmp_path, algorithm=algorithm, publish_weights=weights, canvas=canvas, train_steps=8)
     selfplay_config(tmp_path / 'selfplay.cfg', canvas, useGraphSearch=str(not config.is_gumbel).lower(),
                     subtreeValueBiasFactor=.4, avoidRepeatedPatternUtility=.03, **(backend_config or {}))
     config.validate()
     directory = tmp_path / 'run'
     first = run(directory, config, 1, binary=binary)
     checkpoint = load_checkpoint(directory / 'train/checkpoint.ckpt')
+    if weights == 'swa':
+        assert checkpoint['swa_model']['n_averaged'] > 0
     first_weights = {key: value.clone() for key, value in checkpoint['model'].items()}
     second = run(directory, config, 2, binary=binary)
     assert second['completed_rounds'] == 2 and second['total_samples'] > first['total_samples'] > 0
