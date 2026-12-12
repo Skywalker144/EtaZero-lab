@@ -17,7 +17,7 @@ from test_muzero_model import component_config
 
 def analysis_config(path, *, game='xiangqi', random=True, gumbel=False, **changes):
     values = dict(game=game, numAnalysisThreads=2, numSearchThreads=2, maxVisits=40,
-        maxBoardSizeForNNBuffer=10, nnMaxBatchSize=4, nnCacheSizePowerOfTwo=10,
+        maxBoardSizeForNNBuffer=10, nnMaxBatchSize=4,
         nnMutexPoolSizePowerOfTwo=6, nnRandomize='false', rootSymmetryPruning='false',
         useGraphSearch=str(not gumbel).lower(), wideRootNoise=0,
         ignorePreRootHistory='false', reportAnalysisWinratesAs='WHITE',
@@ -25,6 +25,8 @@ def analysis_config(path, *, game='xiangqi', random=True, gumbel=False, **change
         rootSearchAlgorithm='gumbel' if gumbel else 'puct',
         nonrootSearchAlgorithm='gumbel' if gumbel else 'puct',
         debugSkipNeuralNet=str(random).lower(), logToStdout='false')
+    if changes.get('useMuZero') not in (True, 'true'):
+        values['nnCacheSizePowerOfTwo'] = 10
     values.update(changes)
     path.write_text(''.join(f'{key} = {value}\n' for key, value in values.items()))
     return path
@@ -53,6 +55,21 @@ def run(config, requests, model='/dev/null', human=None):
 def complete(reports):
     assert not [r for r in reports if 'error' in r or 'warning' in r], reports
     return {(r['id'], r['turnNumber']): r for r in reports if 'rootInfo' in r and not r['isDuringSearch']}
+
+
+def test_gumbel_budget_checked_after_all_request_overrides(tmp_path):
+    config = analysis_config(tmp_path/'analysis.cfg', gumbel=True, maxVisits=2**50, maxTime=1)
+    reports = run(config, [
+        request('unbounded'),
+        request('top', maxVisits=7, overrideSettings=dict(maxVisits=2**50)),
+        request('removed', maxVisits=2**50, overrideSettings=dict(maxVisits=7)),
+        request('playouts', overrideSettings=dict(maxPlayouts=5)),
+        request('again', maxVisits=1)])
+    errors = {r['id']: r for r in reports if 'error' in r}
+    assert set(errors) == {'unbounded', 'removed'}
+    assert all('requires a finite maxVisits' in r['error'] for r in errors.values())
+    results = complete([r for r in reports if 'error' not in r])
+    assert {key: r['rootInfo']['visits'] for (key, _), r in results.items()} == dict(top=7, playouts=5, again=1)
 
 
 def check_joint_report(report, human=False):
