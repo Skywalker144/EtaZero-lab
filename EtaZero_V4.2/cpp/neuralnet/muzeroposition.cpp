@@ -163,8 +163,7 @@ std::shared_ptr<Evaluation> PositionEvaluator::initial(const Board& board, const
   else
     SymmetryHelpers::copyInputsWithSymmetry(buffer.spatial.data(),buffer.transformed.data(),
       1,canvas,canvas,desc.numInputChannels,false,symmetry);
-  const bool suppressNoResult = !history.rules.isGo() ||
-    (history.rules.koRule != Rules::KO_SIMPLE && history.rules.scoringRule != Rules::SCORING_TERRITORY);
+  const bool suppressNoResult = !history.rules.allowsNoResult();
   auto orientation = std::make_shared<RootOrientation>(RootOrientation{symmetry,board.x_size,board.y_size,suppressNoResult,nextPlayer});
   auto result = finish(batcher ? batcher->initial(buffer.transformed,buffer.global,buffer.metadata) : randomOutput(buffer),
                        nextPlayer,std::move(orientation),legal,params,buffer);
