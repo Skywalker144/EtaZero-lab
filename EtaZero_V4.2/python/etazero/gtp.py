@@ -26,6 +26,7 @@ class GtpError(RuntimeError):
 class Reply:
     body: str
     analysis: dict | None = None
+    analysis_complete: bool = False
 
 
 class GtpProcess:
@@ -40,6 +41,7 @@ class GtpProcess:
         self.write_lock = RLock()
         self.sequence = 0
         self.active_id = None
+        self.stop_sent = False
         config = Path(config).resolve()
         self.argv = [str(Path(binary or ROOT / 'build/katago').resolve()), 'gtp',
                      '-config', str(config), '-model', str(Path(model).resolve())]
@@ -94,6 +96,7 @@ class GtpProcess:
                 self.sequence += 1
                 request_id = self.sequence
                 self.active_id = request_id
+                self.stop_sent = False
                 try:
                     self.process.stdin.write(f'{request_id} {command}\n'.encode())
                     self.process.stdin.flush()
@@ -110,9 +113,16 @@ class GtpProcess:
                     raise RuntimeError(f'Unexpected native GTP response header: {line[:160]}')
                 body = [header[3]] if header[3] else []
                 analysis = None
+                continuous = command.split(maxsplit=1)[0] == 'kata-analyze'
+                complete = False
                 while (line := self._line(unlimited_wait)) != '':
                     if on_report is not None and line.startswith('{') and header[1] == '=':
                         analysis = json.loads(line)
+                        if continuous and analysis.pop('isDuringSearch', None) is False:
+                            # End the open GTP response and drain its separator with the
+                            # usual timeout. The UI can then wait without an active read.
+                            complete = True
+                            self.stop()
                         on_report(analysis)
                     else:
                         body.append(line)
@@ -127,7 +137,7 @@ class GtpProcess:
                     self.active_id = None
             if header[1] == '?':
                 raise GtpError(text)
-            return Reply(text, analysis)
+            return Reply(text, analysis, complete)
 
     def state(self):
         return json.loads(self.command('kata-get-state').body)
@@ -138,10 +148,11 @@ class GtpProcess:
     def stop(self):
         """Interrupt a cancellable search/analysis using the source GTP newline."""
         with self.write_lock:
-            if self.active_id is not None and self.process is not None and self.process.poll() is None:
+            if self.active_id is not None and not self.stop_sent and self.process is not None and self.process.poll() is None:
                 try:
                     self.process.stdin.write(b'\n')
                     self.process.stdin.flush()
+                    self.stop_sent = True
                 except (BrokenPipeError, OSError):
                     pass  # The command reader reports the actual process failure.
 
