@@ -39,6 +39,7 @@ const phaseNames = {
   diagnosing: '读取网络输出',
   thinking: 'AI 思考中',
   analyzing: '持续分析',
+  analyzed: '分析完成',
   stopping: '正在停止',
   error: '操作失败',
 };
@@ -119,7 +120,9 @@ async function api(path, body) {
 }
 
 function accept(next) {
-  if (state && next.instance === state.instance && next.version < state.version) return;
+  // A long poll can deliver the completed state before the apply acknowledgement.
+  // Settle the pending form against the newest version in either delivery order.
+  if (state && next.instance === state.instance && next.version < state.version) next = state;
   const previous = state;
   if (!state || next.instance !== state.instance || next.game_id !== state.game_id ||
       JSON.stringify(next.game?.moves) !== JSON.stringify(state.game?.moves)) {
@@ -338,8 +341,15 @@ function updateSetup() {
   render();
 }
 
+function selectedGumbel() {
+  return state?.selected_model && selectedModel()?.id === state.selected_model.id &&
+    [true, 'true'].includes(state.parameters?.useGumbel);
+}
+
 function settings() {
   const play = $('mode').value === 'play', type = $('budget-type').value, value = Number($('budget').value);
+  if (play && type === 'time' && selectedGumbel())
+    throw new Error('Gumbel 需要有限的新增或总 visits，不能只设思考时间');
   if (play && (!$('budget').value || !Number.isFinite(value) || value <= 0 || (type !== 'time' && !Number.isSafeInteger(value))))
     throw new Error(type === 'time' ? '思考时间必须大于 0 秒' : 'visits 必须是正整数');
   const cap = 1125899906842624;
@@ -1099,6 +1109,9 @@ function render() {
   $('error').textContent = error;
 
   const run = selectedRun(), model = selectedModel();
+  const timeOption = $('budget-type').querySelector('[value="time"]');
+  timeOption.disabled = Boolean(selectedGumbel());
+  timeOption.textContent = timeOption.disabled ? '思考时间（Gumbel 需要 visits）' : '思考时间（秒）';
   renderModelMeta(run, model);
   const summaryMsg = !run?.config ? '所选目录缺少原生 gtp.cfg，无法创建棋局。' : model ? '' : '暂无可用模型';
   $('model-summary').textContent = summaryMsg;
@@ -1118,7 +1131,7 @@ function render() {
   $('analyze').classList.toggle('analyzing-active', analyzing);
   $('analyze').setAttribute('aria-pressed', String(analyzing));
 
-  const stoppable = ['thinking', 'analyzing', 'opening', 'stopping'].includes(state?.phase);
+  const stoppable = ['thinking', 'analyzing', 'analyzed', 'opening', 'stopping'].includes(state?.phase);
   $('stop').hidden = !stoppable;
   $('stop').disabled = pending || state?.stop_requested;
   $('stop-label').textContent = state?.phase === 'opening' ? '停止生成' : '停止';
