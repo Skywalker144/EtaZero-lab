@@ -22,8 +22,10 @@ pytestmark = pytest.mark.skipif(os.environ.get('ETAZERO_GPU_TESTS') != '1', reas
     ('freestyle', False, True), ('standard', True, False), ('renju', True, True), ('hex', False, True)])
 def test_commands_model_lifetime_and_latent_pv(tmp_path, game, gumbel, fp16):
     model = bundle_for(tmp_path/'model', game, kind='transformer' if game == 'hex' else 'regular')
+    # The last two one-visit searches below explicitly exercise a root cache hit.
     config = gtp_config(tmp_path/'gtp.cfg', game, muzero=True, gumbel=gumbel, random=False,
-                        cudaUseFP16=str(fp16).lower(), numSearchThreads=1, analysisPVLen=12)
+                        cudaUseFP16=str(fp16).lower(), numSearchThreads=1, analysisPVLen=12,
+                        muZeroCacheSizePowerOfTwo=8)
     cmds = ['kata-get-models', 'play B C3', 'play W E5', 'printsgf', 'undo', 'printsgf',
         'kata-raw-nn 0', 'clear_cache', 'clear_board',
         'kata-search_analyze B 0 allow B A1 100 allow W A1 100 pvVisits true pvEdgeVisits true',
@@ -125,7 +127,7 @@ def test_go_handicap_resignation_delay_does_not_apply_to_placement(tmp_path, gam
 def test_live_ponder_analyze_cancel_and_native_clock(tmp_path, gumbel):
     model = bundle_for(tmp_path/'model', 'go')
     config = gtp_config(tmp_path/'gtp.cfg', muzero=True, gumbel=gumbel, random=False,
-        maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true')
+        maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true', maxVisitsPondering=256)
     check_live_gtp(config, model, tmp_path/'live.log')
 
 
