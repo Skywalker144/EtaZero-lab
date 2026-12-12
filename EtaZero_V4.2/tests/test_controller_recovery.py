@@ -29,6 +29,28 @@ def wait_until(predicate, seconds=15):
         time.sleep(.02)
 
 
+def test_training_requires_matching_sample_epoch_and_cursor_progress():
+    start = dict(samples=16, epoch=3)
+    plan = dict(files=['a.npz', 'b.npz'])
+    cursor = dict(files=plan['files'], batch_size=4, batches=1, epoch_batches=1, subepoch=0)
+
+    def complete(samples, epoch, saved=None, target=24):
+        return controller._training_complete(samples, epoch, saved, start, target, plan, 4)
+
+    assert complete(16, 3, target=16)
+    assert not complete(16, 3)
+    assert not complete(20, 3, cursor)
+    assert complete(24, 4)
+    for samples, epoch, saved in [(12, 3, None), (28, 4, None), (20, 4, cursor), (20, 3, None),
+                                  (24, 3, None), (24, 5, None), (24, 4, cursor), (16, 3, cursor)]:
+        with pytest.raises(RuntimeError):
+            complete(samples, epoch, saved)
+    for field, value in [('files', ['b.npz']), ('batch_size', 8), ('batches', 0),
+                         ('epoch_batches', 2), ('subepoch', 1)]:
+        with pytest.raises(RuntimeError, match='synchronous file plan'):
+            complete(20, 3, {**cursor, field: value})
+
+
 @pytest.mark.parametrize("extra", [5, 10])
 def test_interrupt_before_top_up_restores_request_and_game_count(tmp_path, monkeypatch, extra):
     from dataclasses import replace
