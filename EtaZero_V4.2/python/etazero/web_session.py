@@ -208,8 +208,9 @@ class Session:
         try:
             reply = self.engine.command(f'{verb} {player} 25 json true pvVisits true noResultValue true',
                                         on_report=receive, should_stop=cancelled.is_set)
-            if reply.analysis is not None and (continuous or cancelled.is_set() or reply.body == 'play cancelled'):
-                # The source continuous stream has no final snapshot on stop.
+            if (reply.analysis is not None and not reply.analysis_complete and
+                    (continuous or cancelled.is_set() or reply.body == 'play cancelled')):
+                # Interrupted streams have no final snapshot on stop.
                 # Once its response has drained, read the completed tree through
                 # the native query rather than labeling the last periodic frame
                 # as the final state of that search.
@@ -224,7 +225,7 @@ class Session:
                     if len(words) != 2 or words[0] != 'play':
                         raise RuntimeError(f'Unexpected native search response: {reply.body}')
                     move = words[1]
-                stopped = continuous or cancelled.is_set() or move == 'cancelled'
+                stopped = (continuous and not reply.analysis_complete) or cancelled.is_set() or move == 'cancelled'
                 self.analysis['status'] = 'stopped' if stopped else 'complete'
                 if stopped:
                     move = None
