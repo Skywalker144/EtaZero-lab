@@ -136,8 +136,7 @@ double Search::getExploreSelectionValueOfChild(
   if(childVirtualLosses > 0) {
     double virtualLossWeight = childVirtualLosses * searchParams.numVirtualLossesPerThread;
 
-    double utilityRadius = searchParams.winLossUtilityFactor;
-    double virtualLossUtility = (parent.nextPla == P_WHITE ? -utilityRadius : utilityRadius);
+    const double virtualLossUtility = getResultUtilityBounds().worstFor(parent.nextPla);
     double virtualLossWeightFrac = (double)virtualLossWeight / (virtualLossWeight + std::max(0.25,childWeight));
     childUtility = childUtility + (virtualLossUtility - childUtility) * virtualLossWeightFrac;
     childWeight += virtualLossWeight;
@@ -292,11 +291,10 @@ double Search::getFpuValueForChildrenAssumeVisited(
   {
     double fpuReductionMax = isRoot ? searchParams.rootFpuReductionMax : searchParams.fpuReductionMax;
     double fpuLossProp = isRoot ? searchParams.rootFpuLossProp : searchParams.fpuLossProp;
-    double utilityRadius = searchParams.winLossUtilityFactor;
 
     double reduction = fpuReductionMax * sqrt(policyProbMassVisited);
     fpuValue = pla == P_WHITE ? parentUtilityForFPU - reduction : parentUtilityForFPU + reduction;
-    double lossValue = pla == P_WHITE ? -utilityRadius : utilityRadius;
+    const double lossValue = getResultUtilityBounds().worstFor(pla);
     fpuValue = fpuValue + (lossValue - fpuValue) * fpuLossProp;
   }
 
@@ -682,7 +680,7 @@ void Search::selectBestChildToDescend(
 
       FirstExploreEval eval = pair.second;
       double cacheAvgUtility =
-        getResultUtility(eval.avgWinLoss,0.0);
+        getResultUtility(eval.avgWinLoss,eval.avgNoResult);
 
       double selectionValue = getNewExploreSelectionValue(
         node,

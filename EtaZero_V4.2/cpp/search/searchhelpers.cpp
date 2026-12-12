@@ -345,8 +345,7 @@ double Search::interpolateEarly(double halflife, double earlyValue, double value
 }
 
 void Search::getSelfUtilityLCBAndRadiusZeroVisits(double& lcbBuf, double& radiusBuf) const {
-  // Max radius of the entire utility range
-  double utilityRangeRadius = searchParams.winLossUtilityFactor;
+  const double utilityRangeRadius = getResultUtilityBounds().radius();
   radiusBuf = 2.0 * utilityRangeRadius * searchParams.lcbStdevs;
   lcbBuf = -radiusBuf;
   return;
@@ -359,8 +358,7 @@ void Search::getSelfUtilityLCBAndRadius(const SearchNode& parent, const SearchNo
   double weightSum = child->stats.getChildWeight(edgeVisits,childVisits);
   double weightSqSum = child->stats.getChildWeightSq(edgeVisits,childVisits);
 
-  // Max radius of the entire utility range
-  double utilityRangeRadius = searchParams.winLossUtilityFactor;
+  const double utilityRangeRadius = getResultUtilityBounds().radius();
   radiusBuf = 2.0 * utilityRangeRadius * searchParams.lcbStdevs;
   lcbBuf = -radiusBuf;
   if(childVisits <= 0 || weightSum <= 0.0 || weightSqSum <= 0.0)
