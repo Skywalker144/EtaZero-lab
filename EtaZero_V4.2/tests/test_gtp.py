@@ -2,6 +2,8 @@
 import json
 import re
 import subprocess
+from queue import Queue
+from threading import Thread
 
 import pytest
 
@@ -11,7 +13,7 @@ from etazero import ROOT
 def gtp_config(path, game='go', muzero=False, gumbel=False, random=True, **changes):
     values = dict(game=game, rules='tromp-taylor' if game == 'go' else game,
         numSearchThreads=2, maxVisits=32, defaultBoardSize=5,
-        nnCacheSizePowerOfTwo=8, nnMutexPoolSizePowerOfTwo=4, nnRandomize='false',
+        nnMutexPoolSizePowerOfTwo=4, nnRandomize='false',
         useMuZero=str(muzero).lower(), useGraphSearch=str(not (muzero or gumbel)).lower(),
         rootSymmetryPruning='false', subtreeValueBiasFactor=0 if muzero else .4,
         avoidRepeatedPatternUtility=0 if muzero else .03,
@@ -20,6 +22,8 @@ def gtp_config(path, game='go', muzero=False, gumbel=False, random=True, **chang
         analysisWideRootNoise=0, analysisIgnorePreRootHistory='false',
         logToStdout='false', logToStderr='true', logAllGTPCommunication='false', logSearchInfo='true',
         debugSkipNeuralNet=str(random).lower())
+    if not muzero:
+        values['nnCacheSizePowerOfTwo'] = 8
     values.update(changes)
     path.write_text(''.join(f'{k} = {v}\n' for k,v in values.items()))
     return path
@@ -62,6 +66,84 @@ def test_point_game_setup_raw_nn_and_undo(tmp_path, game):
     if game != 'go':
         assert replies[8][0] and replies[9][0]
     assert len(json.loads(replies[10][1])) == 1
+
+
+@pytest.mark.parametrize('changes,field', [
+    (dict(maxVisits=2**50, maxTime=1, searchFactorWhenWinning=.5), 'maxVisits'),
+    (dict(ponderingEnabled='true', maxTimePondering=60), 'maxVisitsPondering'),
+])
+def test_gumbel_rejects_time_only_at_startup(tmp_path, changes, field):
+    config = gtp_config(tmp_path/'gtp.cfg', gumbel=True, **changes)
+    result = subprocess.run(command(config), input='quit\n', capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and f'requires a finite {field}' in result.stderr
+
+
+def test_dynamic_gumbel_switch_inherits_existing_budget_and_root(tmp_path):
+    config = gtp_config(tmp_path/'gtp.cfg', maxVisits=7, useGraphSearch='false')
+    replies = run_gtp(config, ['kata-set-param rootSearchAlgorithm gumbel',
+                               'kata-set-param nonrootSearchAlgorithm gumbel', 'kata-get-params', 'quit'])
+    assert not any(error for error, _ in replies), replies
+    params = json.loads(replies[2][1])
+    assert params['useGumbel'] and params['useGumbelNonroot'] and params['maxVisits'] == 7
+
+
+def test_baseline_gaz_does_not_need_unused_pondering_limit(tmp_path):
+    config = ROOT / 'configs/baseline_gaz/gtp.cfg'
+    result = subprocess.run([*command(config), '-override-config', 'debugSkipNeuralNet=true,nnCacheSizePowerOfTwo=8'],
+                            input='1 kata-get-params\n2 quit\n', capture_output=True, cwd=tmp_path, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    params = json.loads(result.stdout.splitlines()[0].removeprefix('=1 '))
+    assert params['useGumbel'] and params['ponderingEnabled'] == 'false'
+    assert min(params['maxVisitsPondering'], params['maxPlayoutsPondering']) == 2**50
+
+
+def test_gumbel_budget_changes_are_atomic(tmp_path):
+    config = gtp_config(tmp_path/'gtp.cfg', gumbel=True, maxTimePondering=60, ponderingEnabled='false')
+    unlimited = 2**50
+    replies = run_gtp(config, [
+        'kata-get-params', f'kata-set-param maxVisits {unlimited}', 'kata-get-params',
+        'kata-set-params {"ponderingEnabled":true,"maxVisits":17}', 'kata-get-params',
+        'kata-set-params ' + json.dumps(dict(maxVisits=unlimited, maxPlayouts=5,
+                                            ponderingEnabled=True, maxPlayoutsPondering=4)),
+        'kata-get-params', f'kata-set-param maxPlayoutsPondering {unlimited}', 'kata-get-params',
+        'kata-search_analyze B 0 json true', 'quit'])
+    assert [i for i, (error, _) in enumerate(replies) if error] == [1, 3, 7], replies
+    assert all('requires a finite' in replies[i][1] for i in (1, 3, 7))
+    assert replies[0] == replies[2] == replies[4] and replies[6] == replies[8]
+    applied = json.loads(replies[6][1])
+    assert applied['maxVisits'] == unlimited and applied['maxPlayouts'] == 5
+    assert applied['ponderingEnabled'] == 'true' and applied['maxPlayoutsPondering'] == 4
+    assert json.loads(replies[9][1].splitlines()[-2])['rootInfo']['visits'] == 5
+
+
+@pytest.mark.parametrize('verb', ['lz-analyze', 'kata-analyze'])
+@pytest.mark.parametrize('budget', [1, 5])
+def test_gumbel_final_report_precedes_stop_or_next_command(tmp_path, verb, budget):
+    config = gtp_config(tmp_path/'gtp.cfg', 'hex', gumbel=True, maxVisits=budget)
+    messages = Queue()
+    with subprocess.Popen(command(config), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def read():
+            for line in proc.stdout:
+                messages.put(line.strip())
+        reader = Thread(target=read, daemon=True)
+        reader.start()
+        try:
+            proc.stdin.write(f'1 {verb} B 6000\n')
+            proc.stdin.flush()
+            assert messages.get(timeout=5) == '=1'
+            frame = messages.get(timeout=5)
+            assert frame.startswith('info move ')
+            if budget == 1:
+                assert ' visits 0 ' in frame
+            followup = 'stop' if budget == 1 else 'protocol_version'
+            proc.stdin.write(f'2 {followup}\n3 quit\n')
+            proc.stdin.flush()
+            assert proc.wait(timeout=5) == 0
+            reader.join(timeout=2)
+            assert list(messages.queue) == ['', '=2' if budget == 1 else '=2 2', '', '=3', '']
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def test_gumbel_runtime_rejection_does_not_poison_next_config(tmp_path):
