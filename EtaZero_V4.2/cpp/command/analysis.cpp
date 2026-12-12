@@ -1213,6 +1213,11 @@ int MainCmds::analysis(const vector<string>& args) {
         if(!suc)
           continue;
       }
+      // A top-level cap may complete or replace the limits from overrideSettings.
+      if(const char* error = rbase.params.getGumbelBudgetError(false)) {
+        reportErrorForId(rbase.id,input.contains("maxVisits") ? "maxVisits" : "overrideSettings",error);
+        continue;
+      }
 
       if(input.find("analysisPVLen") != input.end()) {
         int64_t buf;
