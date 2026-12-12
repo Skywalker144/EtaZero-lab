@@ -7,6 +7,8 @@ import warnings
 def checkpoint_offsets(*streams):
     offsets = {}
     for stream in streams:
+        if stream is None:
+            continue
         try:
             stream.flush()
             offsets[Path(stream.name).name] = stream.tell()
@@ -19,8 +21,10 @@ def record_resume(directory, offsets, samples, *streams):
     """Record only abandoned suffixes, before any new observation is appended."""
     ranges = {}
     for stream in streams:
-        name = Path(stream.name).name
+        if stream is None:
+            continue
         try:
+            name = Path(stream.name).name
             end = stream.tell()
             start = offsets.get(name) if offsets is not None else None
             if start is not None and start > end:
