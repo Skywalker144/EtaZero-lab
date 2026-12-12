@@ -1233,8 +1233,7 @@ void NNEvaluator::evaluate(
                           buf.errorLogLockout,logger,modelFileName);
   }
   catch(...) { history.printDebugInfo(cout,board); throw; }
-  const bool suppressNoResult = !history.rules.isGo() ||
-    (history.rules.koRule != Rules::KO_SIMPLE && history.rules.scoringRule != Rules::SCORING_TERRITORY);
+  const bool suppressNoResult = !history.rules.allowsNoResult();
   NNPostprocess::value(*buf.result,nextPlayer,suppressNoResult,modelVersion,postProcessParams);
 
   // And record the nnHash in the result and put it into the table
