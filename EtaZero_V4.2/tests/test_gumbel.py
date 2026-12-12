@@ -22,6 +22,27 @@ def gumbel_config(path, game, threads=1, interior="puct", budget=4):
     return path
 
 
+@pytest.mark.parametrize('mode', ['selfplay', 'match', 'gatekeeper'])
+def test_gumbel_time_only_rejected_before_search(tmp_path, mode):
+    from test_gatekeeper import gate_config
+    from test_match import match_config
+    cfg = tmp_path / 'test.cfg'
+    if mode == 'selfplay':
+        gumbel_config(cfg, 'hex')
+        args = ['-models-dir', tmp_path / 'models', '-output-dir', tmp_path / 'out', '-max-games-total', '1']
+    elif mode == 'match':
+        match_config(cfg, [('/dev/null', False)] * 2)  # Only the second bot uses Gumbel.
+        args = []  # A results directory also requires the outer schedule protocol.
+    else:
+        gate_config(cfg, gumbel=True)
+        args = ['-test-models-dir', tmp_path / 'test', '-accepted-models-dir', tmp_path / 'accepted',
+                '-rejected-models-dir', tmp_path / 'rejected', '-sgf-output-dir', tmp_path / 'matches']
+    result = subprocess.run([ROOT / 'build/katago', mode, '-config', cfg, *args,
+                             '-override-config', f'maxVisits={2**50},maxPlayouts={2**50},maxTime=1'],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and 'Gumbel requires a finite maxVisits' in result.stdout + result.stderr, result
+
+
 @pytest.mark.parametrize('game', ['go', 'renju', 'hex'])
 @pytest.mark.parametrize('threads', [1, 4])
 @pytest.mark.parametrize('interior', ['puct', 'gumbel'])
