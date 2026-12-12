@@ -17,6 +17,31 @@ def profile(path, game, **options):
     return config_for_gtp(path, **options) if game == 'xiangqi' else gtp_config(path, game, **options)
 
 
+@pytest.mark.parametrize('budget', [1, 5])
+def test_bounded_analysis_final_frame_before_first_period_and_reuse(tmp_path, budget):
+    config = profile(tmp_path / 'gtp.cfg', 'hex', gumbel=True, maxVisits=budget)
+    with GtpProcess(config, '/dev/null') as engine:
+        engine.timeout = 1
+        reports = []
+        reply = engine.command('kata-analyze B 6000 json true pvVisits true noResultValue true',
+                               on_report=reports.append)
+        assert reply.body == '' and reply.analysis_complete
+        assert reports == [engine.analysis()] == [reply.analysis]
+        assert reply.analysis['rootInfo']['visits'] == budget
+        with pytest.raises(GtpError, match='finite maxVisits'):
+            engine.command('kata-set-params {"maxVisits":1125899906842624,"maxPlayouts":1125899906842624,"maxTime":1}')
+        assert engine.state()['moves'] == []
+
+
+def test_gumbel_silent_search_still_times_out_before_completion(tmp_path):
+    config = profile(tmp_path / 'gtp.cfg', 'hex', gumbel=True, maxVisits=10**9)
+    with GtpProcess(config, '/dev/null') as engine:
+        engine.timeout = .1
+        with pytest.raises(RuntimeError, match='response timed out'):
+            engine.command('kata-analyze B 6000 json true', on_report=lambda _: None)
+        assert engine.process.poll() is not None
+
+
 def report_command(player='B', continuous=False):
     verb = 'kata-analyze' if continuous else 'kata-search_analyze_cancellable'
     return f'{verb} {player} 1 json true pvVisits true noResultValue true'
