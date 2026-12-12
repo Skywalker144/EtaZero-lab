@@ -105,6 +105,9 @@ def test_source_game_runner_muzero_to_learner(tmp_path, game):
     model = make_model(game).eval()
     export_components(model, tmp_path / 'model', 'game-runner')
     cfg = tmp_path / 'play.cfg'
+    # Placement games take a mean move count. Keep the intended 15% of the
+    # 3x3 board so policy initialization leaves positions for search.
+    init = 'policyInitAvgMoveNum = 1.35' if game in ('renju', 'hex') else 'policyInitAreaProp = 0.15'
     cfg.write_text(f'''@include {os.path.relpath(ROOT / 'configs/checks/source_go.cfg', tmp_path)}
 game = {game}
 testFP16 = true
@@ -119,7 +122,7 @@ subtreeValueBiasFactor = 0
 rootSymmetryPruning = false
 rootNumSymmetriesToSample = 1
 initGamesWithPolicy = true
-policyInitAreaProp = 0.15
+{init}
 handicapProb = {1 if game == 'go' else 0}
 {'numExtraBlackFixed = 1' if game == 'go' else ''}
 cheapSearchProb = 1
