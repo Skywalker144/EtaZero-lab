@@ -5,6 +5,26 @@
 
 using nlohmann::json;
 
+int64_t SearchParams::scaledVisitLimit(int64_t limit, double searchFactor) {
+  if(searchFactor == 1.0)
+    return limit;
+  return (int64_t)ceil(std::min((double)(1LL << 62), limit * searchFactor));
+}
+
+const char* SearchParams::getGumbelBudgetError(bool pondering, double searchFactor) const {
+  if(!useGumbel)
+    return nullptr;
+  const int64_t limit = pondering ? std::min(maxVisitsPondering,maxPlayoutsPondering) : std::min(maxVisits,maxPlayouts);
+  // The unlimited sentinel must not become a fictitious SH schedule through scaling.
+  if(limit < 1 || limit >= (1LL << 50))
+    return pondering ? "Gumbel pondering requires a finite maxVisitsPondering or maxPlayoutsPondering (1 to 2^50-1)"
+                     : "Gumbel requires a finite maxVisits or maxPlayouts (1 to 2^50-1); time alone is insufficient";
+  const int64_t scaled = std::isfinite(searchFactor) && searchFactor > 0 ? scaledVisitLimit(limit,searchFactor) : 0;
+  if(scaled < 1 || scaled >= (1LL << 50))
+    return "Gumbel requires a finite visit budget after applying searchFactor (1 to 2^50-1)";
+  return nullptr;
+}
+
 bool SearchParams::hasHumanSLTreeExploration() const {
   return humanSLPlaExploreProbWeightless > 0 || humanSLPlaExploreProbWeightful > 0 ||
          humanSLOppExploreProbWeightless > 0 || humanSLOppExploreProbWeightful > 0;

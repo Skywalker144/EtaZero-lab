@@ -189,6 +189,11 @@ struct SearchParams {
 
   //Search-relative conflict: snapshot allocation cannot replace the strict SH root schedule.
   const char* getGumbelVisitCapError(Player rootPla, Player searchFor) const;
+  const char* getGumbelBudgetError(bool pondering, double searchFactor = 1.0) const;
+  static int64_t scaledVisitLimit(int64_t limit, double searchFactor);
+  bool shouldUseNoisePruning(bool isRoot) const {
+    return useNoisePruning && !(useGumbel && (isRoot || useGumbelNonroot));
+  }
   bool hasHumanSLTreeExploration() const;
 
   // Hash of all parameters, such that params that compare unequal hash differently (with high probability).
