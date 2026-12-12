@@ -69,12 +69,18 @@ def test_native_gatekeeper_refuses_to_overwrite_committed_receipt(tmp_path):
     assert not (tmp_path / 'test').exists()
 
 
-def native_command(tmp_path, game, muzero, threshold, *, moves=30, games=6, gumbel=False):
+def native_command(tmp_path, game, muzero, threshold, *, moves=30, games=6, gumbel=False, fixed_opinions=False):
     baseline = tmp_path / 'accepted/baseline'
     baseline.mkdir(parents=True)
     if muzero:
         baseline.rmdir()
-        export_components(make_model(game), baseline, 'baseline')
+        model = make_model(game)
+        if fixed_opinions:
+            with torch.no_grad():
+                head = model.prediction.value_head.linear_valuehead
+                head.weight.zero_()
+                head.bias.copy_(torch.tensor([8., -8., -8., -8.]))
+        export_components(model, baseline, 'baseline')
     else:
         model = placement_model()
         checkpoint = tmp_path / 'model.ckpt'
@@ -84,7 +90,12 @@ def native_command(tmp_path, game, muzero, threshold, *, moves=30, games=6, gumb
             '-filename-prefix', 'model'], capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
     candidate = tmp_path / 'test/candidate'
-    shutil.copytree(baseline, candidate)
+    if fixed_opinions:
+        with torch.no_grad():
+            head.bias.copy_(torch.tensor([-8., -8., 8., -8.]))
+        export_components(model, candidate, 'candidate')
+    else:
+        shutil.copytree(baseline, candidate)
     receipt = tmp_path / 'result.json'
     config = gate_config(tmp_path / 'gate.cfg', game, moves, games, gumbel)
     command = [str(ROOT / 'build/katago'), 'gatekeeper', '-config', str(config),
@@ -93,6 +104,25 @@ def native_command(tmp_path, game, muzero, threshold, *, moves=30, games=6, gumb
         '-required-candidate-win-prop', str(threshold), '-no-autoreject-old-models',
         '-result-file', str(receipt), '-override-config', f'useMuZero={str(muzero).lower()}']
     return command, receipt
+
+
+@gpu
+@pytest.mark.parametrize('turns', [8, 9])
+def test_rule_draw_precedes_resignation_on_last_move(tmp_path, turns):
+    # Both models always predict a candidate loss. On a 3x3 board Renju must draw
+    # on ply nine. White can still resign on ply eight in the control games.
+    command, receipt = native_command(tmp_path, 'renju', True, .5, fixed_opinions=True)
+    command[-1] += f',balanceOpeningProb=0,maxVisits=1,allowResignation=true,resignConsecTurns={turns},resignThreshold=-0.5'
+    result = subprocess.run(command, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(receipt.read_text())
+    games = [line for file in (tmp_path / 'matches/candidate').glob('*.sgfs')
+             for line in file.read_text().splitlines() if line.strip()]
+    assert len(games) == report['games'] >= 2
+    resignations = sum('+R]' in line for line in games)
+    assert report['outcomes']['loss'] == resignations
+    assert report['outcomes']['draw'] == len(games) - resignations
+    assert (resignations > 0) == (turns == 8)
 
 
 @gpu
