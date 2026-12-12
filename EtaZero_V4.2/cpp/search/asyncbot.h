@@ -89,13 +89,15 @@ class AsyncBot {
   void ponder();
   void ponder(double searchFactor);
 
-  //Terminate any existing searches, and then begin pondering while periodically calling the specified callback
+  //Standalone analysis. On natural Gumbel completion, report once after all
+  //periodic callbacks, using onComplete if the protocol distinguishes final frames.
   void analyzeAsync(
     Player movePla,
     double searchFactor,
     double callbackPeriod,
     double firstCallbackAfter,
-    const std::function<void(const Search* search)>& callback
+    const std::function<void(const Search* search)>& callback,
+    const std::function<void(const Search* search)>& onComplete = nullptr
   );
   //Same as genMove but with periodic analyze callbacks
   void genMoveAsyncAnalyze(
@@ -172,6 +174,7 @@ class AsyncBot {
   double analyzeCallbackPeriod;
   double analyzeFirstCallbackAfter;
   std::function<void(const Search* search)> analyzeCallback;
+  std::function<void(const Search* search)> analyzeCompleteCallback;
   std::function<void()> searchBegunCallback;
 
   void stopAndWaitAlreadyLocked(std::unique_lock<std::mutex>& lock);

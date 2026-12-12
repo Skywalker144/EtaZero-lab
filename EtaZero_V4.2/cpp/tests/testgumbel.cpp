@@ -12,6 +12,78 @@
 #include "../search/analysisdata.h"
 
 using namespace Gumbel;
+
+struct TestGumbelPruning {
+  static void check(NNEvaluator* nn, Logger& logger) {
+    Board board(5,5);
+    BoardHistory hist(board,P_WHITE,Rules::forGame(Rules::Game::HEX),0,BoardHistoryModes());
+    for(int mode : {0,1,2}) for(bool enabled : {true,false}) {
+      SearchParams params;
+      params.useGumbel = mode != 0;
+      params.useGumbelNonroot = mode == 2;
+      params.useGraphSearch = false;
+      params.gumbel.sample_visits = true;
+      params.maxVisits = 9;
+      params.useNoisePruning = enabled;
+      params.noisePruneUtilityScale = 0.01;
+      params.noisePruningCap = 2;
+      params.rootNoiseEnabled = false;
+      params.valueWeightExponent = 0;
+      params.useUncertainty = false;
+      Search search(params,nn,&logger,"pruning-order");
+      search.setPosition(P_WHITE,board,hist);
+      SearchThread thread(0,search);
+      for(bool root : {true,false}) for(bool reverse : {true,false}) {
+        // Identical priors, utilities and visits. Only the allocation order changes.
+        search.beginSearch(false);
+        SearchNode interior(P_WHITE,false,0,Hash128()), good(P_BLACK,false,0,Hash128()), bad(P_BLACK,false,0,Hash128());
+        SearchNode& node = root ? *search.rootNode : interior;
+        node.initializeChildren();
+        node.state.store(SearchNode::STATE_EXPANDED0);
+        node.stats.visits.store(9);
+        for(SearchNode* n : {&node,&good,&bad}) {
+          auto output = std::make_shared<NNOutput>();
+          output->whiteWinProb = output->whiteLossProb = 0.5f;
+          output->whiteDrawProb = output->whiteNoResultProb = 0;
+          output->shorttermWinlossError = n == &bad ? 1 : 0;
+          std::fill(output->policyProbs,output->policyProbs+NNPos::MAX_NN_POLICY_SIZE,-1);
+          output->policyProbs[0] = 0.875f;
+          output->policyProbs[1] = 0.125f;
+          n->storeNNOutputIfNull(new std::shared_ptr<NNOutput>(output));
+        }
+        auto edges = node.getChildren();
+        for(int i = 0; i < 2; i++) {
+          auto& edge = edges[reverse ? 1-i : i];
+          SearchNode& child = i == 0 ? good : bad;
+          edge.setMoveLoc(Location::getLoc(i,0,5));
+          edge.store(&child);
+          edge.setEdgeVisits(4);
+          child.stats.visits.store(4);
+          child.stats.weightSum.store(4);
+          child.stats.weightSqSum.store(4);
+          child.stats.winLossValueAvg.store(i == 0 ? 0.5 : -0.5);
+          child.stats.utilityAvg.store(i == 0 ? 0.5 : -0.5);
+          child.stats.utilitySqAvg.store(0.25);
+        }
+        search.recomputeNodeStats(node,thread,0,root);
+        std::vector<AnalysisData> report;
+        search.getAnalysisData(node,report,0,true,1,false);
+        double error = search.getShallowAverageShorttermWLError(&node);
+        // PUCT removes the cap of 2 only if the high-prior child occurs first.
+        const bool puct = mode == 0 || (mode == 1 && !root);
+        const double badWeight = enabled && puct && !reverse ? 2 : 4;
+        testAssert(node.stats.weightSum.load() == 5 + badWeight);
+        testAssert(std::abs(node.stats.utilityAvg.load() - (2 - 0.5*badWeight)/(5 + badWeight)) < 1e-11);
+        testAssert(report.size() == 2);
+        for(const auto& move : report)
+          testAssert(move.weightFactor == (move.move == Location::getLoc(0,0,5) ? 4 : badWeight));
+        testAssert(std::abs(error - badWeight/(5 + badWeight)) < 1e-11);
+        search.clearSearch();
+      }
+    }
+  }
+};
+
 namespace {
 void near(double a,double b) { testAssert(std::fabs(a-b) < 1e-11); }
 void mathAndScheduling() {
@@ -52,6 +124,51 @@ void sourceSearch() {
   NeuralNet::globalInitialize();
   Logger logger(nullptr,false,false,false);
   auto nn = std::unique_ptr<NNEvaluator>(TestSearchCommon::startNNEval("/dev/null",logger,"gumbel",5,5,0,true,false,false,true,false));
+  TestGumbelPruning::check(nn.get(),logger);
+  {
+    const int64_t unlimited = 1LL << 50;
+    SearchParams p;
+    p.useGraphSearch = false;
+    p.useGumbel = true;
+    testAssert(p.getGumbelBudgetError(false,0.5) && p.getGumbelBudgetError(true,0.5));
+    p.maxVisits = 0;
+    testAssert(p.getGumbelBudgetError(false));
+    p.maxVisits = unlimited - 1;
+    testAssert(!p.getGumbelBudgetError(false) && p.getGumbelBudgetError(false,2));
+    p.maxPlayouts = 7;
+    testAssert(!p.getGumbelBudgetError(false,2) && p.getGumbelBudgetError(false,0));
+    testAssert(p.getGumbelBudgetError(false,NAN) && p.getGumbelBudgetError(false,INFINITY));
+    Board board(5,5);
+    BoardHistory hist(board,P_BLACK,Rules::forGame(Rules::Game::HEX),0,BoardHistoryModes());
+    auto reject = [](const std::function<void()>& f) {
+      try { f(); testAssert(false); }
+      catch(const StringError& e) { testAssert(std::string(e.what()).find("finite") != std::string::npos); }
+    };
+    Search search(p,nn.get(),&logger,"bounded");
+    search.setPosition(P_BLACK,board,hist);
+    reject([&]() { search.runWholeSearch(nullptr,nullptr,false,TimeControls(),1e40); });
+    reject([&]() { search.runWholeSearch(nullptr,nullptr,true,TimeControls(),0.5); });
+    search.runWholeSearch(nullptr,nullptr,false,TimeControls(),0.5);
+    testAssert(search.getRootVisits() == 4 && search.gumbelRoot->pending() == 0);
+    AsyncBot bot(p,nn.get(),&logger,"bounded-async");
+    bot.setPosition(P_BLACK,board,hist);
+    reject([&]() { bot.ponder(0.5); });
+    reject([&]() { bot.genMoveSynchronous(P_BLACK,TimeControls(),1e40); });
+    std::vector<int64_t> frames;
+    auto receive = [&](const Search* s) { frames.push_back(s->getRootVisits()); };
+    reject([&]() { bot.genMoveSynchronousAnalyze(P_BLACK,TimeControls(),1e40,60,60,receive); });
+    reject([&]() { bot.analyzeAsync(P_BLACK,1e40,60,60,receive); });
+    for(double factor : {1.0,0.1}) {
+      bot.analyzeAsync(P_BLACK,factor,60,60,receive);
+      bot.waitForSearchToEnd();
+    }
+    testAssert(frames == std::vector<int64_t>({7,1}));
+    p.maxPlayoutsPondering = 3;
+    bot.setParams(p);
+    bot.ponder(1.0);
+    bot.waitForSearchToEnd();
+    testAssert(bot.getSearch()->getRootVisits() == 3 && frames.size() == 2);
+  }
   for(auto game : {Rules::Game::GO,Rules::Game::RENJU,Rules::Game::HEX}) for(int threads : {1,4}) for(int budget : {1,2,7,32}) for(bool interior : {false,true}) {
     SearchParams params; params.useGumbel = true; params.useGraphSearch = false; params.numThreads = threads;
     params.useGumbelNonroot = interior;
@@ -212,6 +329,7 @@ void sourceSearch() {
       catch(const StringError& error) { rejected = std::string(error.what()).find("Gumbel root visit-cap") != std::string::npos; }
       testAssert(rejected);
       params.visitCapContemptPla = C_EMPTY;
+      params.maxVisitsPondering = params.maxPlayoutsPondering = 192;
       capped.setParams(params);
       capped.runWholeSearch(P_BLACK);
       testAssert(capped.getRootVisits() == 192);
@@ -220,7 +338,7 @@ void sourceSearch() {
       try { capped.runWholeSearch(P_WHITE,true); }
       catch(const StringError& error) { rejected = std::string(error.what()).find("Gumbel root visit-cap") != std::string::npos; }
       testAssert(rejected); // Ponder still searches for black, so the white root is capped.
-      params.visitCapContemptPla = P_BLACK; params.maxVisitsPondering = params.maxPlayoutsPondering = 192;
+      params.visitCapContemptPla = P_BLACK;
       capped.setParams(params);
       capped.runWholeSearch(P_WHITE,true);
       testAssert(capped.getRootVisits() == 192 && TestVisitCap::checkTree(capped) > 0);

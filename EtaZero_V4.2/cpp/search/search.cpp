@@ -655,7 +655,7 @@ void Search::runWholeSearch(
     logger->write("Warning: bool atomic shouldStopNow is not lock free");
 
   //Do this first, just in case this causes us to clear things and have 0 effective time carried over
-  beginSearch(pondering);
+  beginSearch(pondering,searchFactor);
   if(searchBegun != NULL)
     (*searchBegun)();
   const int64_t numNonPlayoutVisits = getRootVisits();
@@ -665,18 +665,9 @@ void Search::runWholeSearch(
   int64_t maxPlayouts = pondering ? searchParams.maxPlayoutsPondering : searchParams.maxPlayouts;
   double maxTime = pondering ? searchParams.maxTimePondering : searchParams.maxTime;
 
-  {
-    //Possibly reduce computation time, for human friendliness
-
-    if(searchFactor != 1.0) {
-      double cap = (double)((int64_t)1L << 62);
-      maxVisits = (int64_t)ceil(std::min(cap, maxVisits * searchFactor));
-      maxPlayouts = (int64_t)ceil(std::min(cap, maxPlayouts * searchFactor));
-      maxTime = maxTime * searchFactor;
-    }
-  }
-
-  if(searchParams.useGumbel) gumbelBudget = std::max<int64_t>(0,std::min(maxVisits,maxPlayouts)-1);
+  maxVisits = SearchParams::scaledVisitLimit(maxVisits,searchFactor);
+  maxPlayouts = SearchParams::scaledVisitLimit(maxPlayouts,searchFactor);
+  maxTime *= searchFactor;
   std::exception_ptr searchError;
   std::mutex searchErrorMutex;
   int capThreads = 0x3fffFFFF;
@@ -833,11 +824,13 @@ void Search::checkMuZeroParams(const SearchParams& params) const {
 //If we're being asked to search from a position where the game is over, this is fine. Just keep going, the boardhistory
 //should reasonably tolerate just continuing. We do NOT want to clear history because we could inadvertently make a move
 //that an external ruleset COULD think violated superko.
-void Search::checkSearchParams(bool pondering) const {
+void Search::checkSearchParams(bool pondering, double searchFactor) const {
   checkMuZeroParams(searchParams);
   if(searchParams.useGumbelNonroot && !searchParams.useGumbel)
     throw StringError("Gumbel nonroot selection requires Gumbel root search");
   if(searchParams.useGumbel) {
+    if(const char* error = searchParams.getGumbelBudgetError(pondering,searchFactor))
+      throw StringError(error);
     searchParams.gumbel.validate();
     if(searchParams.useGraphSearch)
       throw StringError("Gumbel requires graph search disabled");
@@ -856,8 +849,8 @@ void Search::checkSearchParams(bool pondering) const {
     throw StringError(error);
 }
 
-void Search::beginSearch(bool pondering) {
-  checkSearchParams(pondering);
+void Search::beginSearch(bool pondering, double searchFactor) {
+  checkSearchParams(pondering,searchFactor);
   if(muZeroEvaluator || searchParams.useGumbel) clearSearch();
 
   //Invariant: every setter that installs or rebuilds rootHistory or changes params/nnEvaluator
@@ -906,7 +899,7 @@ void Search::beginSearch(bool pondering) {
     //Changing the capped player clears the tree, including the old scheduler budget.
     int64_t limit = std::min(pondering ? searchParams.maxVisitsPondering : searchParams.maxVisits,
                             pondering ? searchParams.maxPlayoutsPondering : searchParams.maxPlayouts);
-    gumbelBudget = std::max<int64_t>(0,limit-1);
+    gumbelBudget = SearchParams::scaledVisitLimit(limit,searchFactor)-1;
   }
 
   clearOldNNOutputs();

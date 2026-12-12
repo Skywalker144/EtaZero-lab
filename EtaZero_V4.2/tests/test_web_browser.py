@@ -40,6 +40,19 @@ def test_native_browser_board_history_analysis_and_parameters(tmp_path, game, gu
                 browser=browser_api.chromium.launch(headless=True)
                 page=browser.new_page(viewport={'width':1440,'height':1100})
                 errors=[];page.on('pageerror',lambda error: errors.append(str(error)))
+                if gumbel and game == 'hex':
+                    # Force the state poll to win the race against the first apply acknowledgement.
+                    page.add_init_script("""{
+                      const original = window.fetch;
+                      window.fetch = async (...args) => {
+                        const response = await original(...args);
+                        if (args[0] === '/api/apply' && !window.delayedSetup) {
+                          window.delayedSetup = true;
+                          while (!state?.game || state.busy) await new Promise(r => setTimeout(r, 10));
+                        }
+                        return response;
+                      };
+                    }""")
                 open_game(page,f'http://127.0.0.1:{server.server_port}')
                 assert page.evaluate('state.game.game') == game
                 assert page.locator('#board [data-point]').count() == (90 if game=='xiangqi' else 25)
@@ -78,7 +91,12 @@ def test_native_browser_board_history_analysis_and_parameters(tmp_path, game, gu
                 page.click('#branch');ready(page,'state.game.moves.length === 1 && !state.busy')
                 page.click('#undo');ready(page,'state.game.moves.length === 0 && !state.busy')
                 assert app.snapshot()['game']==before
-                page.click('#analyze');ready(page,'state.analysis?.report && state.phase === "analyzing"')
+                assert page.locator('#budget-type option[value=time]').evaluate('option => option.disabled') == gumbel
+                page.click('#analyze')
+                phase = 'analyzed' if gumbel else 'analyzing'
+                ready(page, f'state.analysis?.report && state.phase === "{phase}"')
+                if gumbel:
+                    assert app.snapshot()['analysis']['status'] == 'complete'
                 assert page.locator('#perspective').inner_text().startswith('报告视角：'+('黑方' if game=='xiangqi' else '白方'))
                 page.click('#stop');ready(page)
                 report=app.snapshot()['analysis']['report']

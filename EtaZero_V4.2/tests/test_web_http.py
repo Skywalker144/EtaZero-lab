@@ -8,7 +8,7 @@ import pytest
 
 from etazero.web_app import App, Conflict
 from web.http import make_server
-from test_web_session import GAMES, catalog_for, idle, analyzed
+from test_web_session import GAMES, catalog_for, idle, wait_for
 from test_web_native import profile
 
 
@@ -55,14 +55,18 @@ def test_http_native_game_analysis_cancel_and_recovery(tmp_path, game):
             idle(app)
             stale = dict(version=start['version'], game_id=start['game_id'], move=first)
             assert request(server, '/api/play', stale)[0] == 409
-            assert command(server, 'analyze')[0] == 202
-            before = analyzed(app)
+            status, before, _ = command(server, 'analyze')
+            assert status == 202
+            done = wait_for(app, lambda s: s['phase'] == 'analyzed')
+            assert done['analysis_enabled'] and done['analysis']['status'] == 'complete'
+            assert done['analysis']['report']['rootInfo']['visits'] == 8
             status, progress, _ = request(server, f'/api/state?since={before["version"]}')
             assert status == 200 and progress['version'] > before['version']
             assert 'rootInfo' in progress['analysis']['report'] and 'policy' in progress['analysis']['report']
             assert 'requests' not in progress['analysis']['report']  # No fabricated legacy metrics.
             assert command(server, 'stop')[0] == 202
             stopped = idle(app)
+            assert stopped['analysis'] == done['analysis'] and not stopped['analysis_enabled']
             assert stopped['game']['moves'] == [['B', first]]
             assert command(server, 'undo')[0] == 202
             assert idle(app)['game'] == start['game']

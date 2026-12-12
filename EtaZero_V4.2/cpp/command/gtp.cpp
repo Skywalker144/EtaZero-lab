@@ -968,16 +968,17 @@ struct GTPEngine {
     buf.resize(keptMoves);
   }
 
-  std::function<void(const Search* search)> getAnalyzeCallback(Player pla, const AnalyzeArgs& args) {
+  std::function<void(const Search* search)> getAnalyzeCallback(Player pla, const AnalyzeArgs& args, bool finalFrame = false) {
     std::function<void(const Search* search)> callback;
     if(args.jsonOutput) {
       // This is the same report as the native JSON analysis engine. The GTP
       // framing and final play/cancelled response keep their source semantics.
-      return [args,this](const Search* search) {
+      return [args,this,finalFrame](const Search* search) {
         nlohmann::json report;
         if(search->getAnalysisJson(perspective,analysisPVLen,preventEncore,true,
                                   args.showPVVisits || args.showPVEdgeVisits,args.showNoResultValue,report)) {
           report["turnNumber"] = search->getRootHist().getCurrentTurnNumber();
+          if(finalFrame) report["isDuringSearch"] = false;
           cout << report.dump() << endl;
         }
       };
@@ -1522,9 +1523,16 @@ struct GTPEngine {
     bot->setAvoidMoveUntilByLoc(args.avoidMoveUntilByLocBlack,args.avoidMoveUntilByLocWhite);
     bot->setRootFocus(args.focusMoves,args.focusWeights,args.focusProb);
 
-
-    double searchFactor = 1e40; //go basically forever
-    bot->analyzeAsync(pla, searchFactor, args.secondsPerReport, args.secondsPerReport, callback);
+    // The GTP response stays open until the next input even after bounded SH.
+    if(analysisParams.useGumbel) {
+      AnalyzeArgs finalArgs = args;
+      // Text protocols need a move even when the only visit evaluated the root.
+      finalArgs.minMoves = std::max(1,args.minMoves);
+      bot->analyzeAsync(pla,1.0,args.secondsPerReport,args.secondsPerReport,callback,
+                        getAnalyzeCallback(pla,finalArgs,true));
+    }
+    else
+      bot->analyzeAsync(pla,1e40,args.secondsPerReport,args.secondsPerReport,callback);
   }
 
 
@@ -2130,7 +2138,13 @@ int MainCmds::gtp(const vector<string>& args) {
   if(!initialRules.isGo() && initialRules.komi != 0)
     throw StringError("Non-Go games require zero komi");
 
-  auto validateSearchParams = [useMuZero,hasHumanModel,humanIsMuZero](const SearchParams& params) {
+  auto validateSearchParams = [useMuZero,hasHumanModel,humanIsMuZero](const SearchParams& params, bool pondering) {
+    if(const char* error = params.getGumbelBudgetError(false))
+      throw ConfigParsingError(error);
+    if(pondering) {
+      if(const char* error = params.getGumbelBudgetError(true))
+        throw ConfigParsingError(error);
+    }
     if(useMuZero && (params.useGraphSearch || params.subtreeValueBiasFactor != 0 || params.avoidRepeatedPatternUtility != 0))
       throw StringError("MuZero latent search excludes real-board graph, SVB and repeated-pattern bonuses");
     if(useMuZero && hasHumanModel && !humanIsMuZero && params.hasHumanSLTreeExploration())
@@ -2157,12 +2171,18 @@ int MainCmds::gtp(const vector<string>& args) {
 
   SearchParams initialGenmoveParams;
   SearchParams initialAnalysisParams;
-  loadParams(cfg,initialGenmoveParams,initialAnalysisParams);
-  validateSearchParams(initialGenmoveParams);
-  validateSearchParams(initialAnalysisParams);
+  bool ponderingEnabled = false;
+  try {
+    loadParams(cfg,initialGenmoveParams,initialAnalysisParams);
+    ponderingEnabled = cfg.contains("ponderingEnabled") && cfg.getBool("ponderingEnabled");
+    validateSearchParams(initialGenmoveParams,ponderingEnabled);
+    validateSearchParams(initialAnalysisParams,false);
+  }
+  catch(const ConfigParsingError& error) {
+    cerr << error.what() << endl;
+    return 1;
+  }
   logger.write("Using " + Global::intToString(initialGenmoveParams.numThreads) + " CPU thread(s) for search");
-
-  bool ponderingEnabled = cfg.contains("ponderingEnabled") ? cfg.getBool("ponderingEnabled") : false;
 
 
   bool allowResignation = cfg.contains("allowResignation") ? cfg.getBool("allowResignation") : false;
@@ -2819,6 +2839,8 @@ int MainCmds::gtp(const vector<string>& args) {
             // Add required parameter so that it passes validation
             if(!cleanCfg.contains("numSearchThreads"))
               cleanCfg.overrideKey("numSearchThreads",Global::intToString(engine->getGenmoveParams().numThreads));
+            if(cleanCfg.contains("nonrootSearchAlgorithm") && !cleanCfg.contains("rootSearchAlgorithm"))
+              cleanCfg.overrideKey("rootSearchAlgorithm",engine->getGenmoveParams().useGumbel ? "gumbel" : "puct");
 
             SearchParams buf1;
             SearchParams buf2;
@@ -2851,11 +2873,11 @@ int MainCmds::gtp(const vector<string>& args) {
           SearchParams genmoveParams;
           SearchParams analysisParams;
           loadParams(candidateCfg,genmoveParams,analysisParams);
-          validateSearchParams(genmoveParams);
-          validateSearchParams(analysisParams);
 
           bool desiredAllowResignation = candidateCfg.contains("allowResignation") ? candidateCfg.getBool("allowResignation") : allowResignation;
           bool desiredPonderingEnabled = candidateCfg.contains("ponderingEnabled") ? candidateCfg.getBool("ponderingEnabled") : ponderingEnabled;
+          validateSearchParams(genmoveParams,desiredPonderingEnabled);
+          validateSearchParams(analysisParams,false);
           double desiredDelayMoveScale = candidateCfg.contains("delayMoveScale") ? candidateCfg.getDouble("delayMoveScale",0.0,10000.0) : engine->delayMoveScale;
           double desiredDelayMoveMax = candidateCfg.contains("delayMoveMax") ? candidateCfg.getDouble("delayMoveMax",0.0,1000000.0) : engine->delayMoveMax;
 

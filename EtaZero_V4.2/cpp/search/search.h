@@ -359,10 +359,10 @@ struct Search {
     double searchFactor
   );
 
-  void checkSearchParams(bool pondering) const;
+  void checkSearchParams(bool pondering, double searchFactor = 1.0) const;
 
   //Expert manual playout-by-playout interface
-  void beginSearch(bool pondering);
+  void beginSearch(bool pondering, double searchFactor = 1.0);
   bool runSinglePlayout(SearchThread& thread, double upperBoundVisitsLeft);
 
   //================================================================================================================
@@ -515,6 +515,20 @@ private:
   double getResultUtility(double winlossValue, double noResultValue) const;
   double getResultUtilityFromNN(const NNOutput& nnOutput) const;
   double getUtilityFromNN(const NNOutput& nnOutput) const;
+  // White-perspective endpoints of the reachable result values, before search bonuses.
+  struct ResultUtilityBounds {
+    double lower;
+    double upper;
+    double worstFor(Player pla) const { return pla == P_WHITE ? lower : upper; }
+    double radius() const { return 0.5 * (upper - lower); }
+  };
+  ResultUtilityBounds getResultUtilityBounds() const {
+    const double wl = searchParams.winLossUtilityFactor;
+    const double nr = rootHistory.rules.allowsNoResult() ? searchParams.noResultUtilityForWhite : 0.0;
+    return {std::min(-wl,nr),std::max(wl,nr)};
+  }
+  friend struct TestResultUtility;
+  friend struct TestGumbelPruning;
 
   //----------------------------------------------------------------------------------------
   // Miscellaneous search biasing helpers, root move selection, etc.

@@ -63,6 +63,7 @@ AsyncBot::AsyncBot(Search* ownedSearch)
    analyzeCallbackPeriod(-1),
    analyzeFirstCallbackAfter(-1),
    analyzeCallback(),
+   analyzeCompleteCallback(),
    searchBegunCallback()
 {
   searchThread = std::thread(&AsyncBot::searchThreadLoop,this);
@@ -200,7 +201,7 @@ void AsyncBot::genMoveAsync(Player movePla, int searchId, const TimeControls& tc
 
   if(movePla != search->rootPla)
     search->setPlayerAndClearHistory(movePla);
-  search->checkSearchParams(false);
+  search->checkSearchParams(false,sf);
 
   queuedSearchId = searchId;
   queuedOnMove = onMove;
@@ -250,7 +251,7 @@ void AsyncBot::ponder(double sf) {
 
   //Read search-relative state only while idle under the source control lock,
   //and reject the conflict before waking the worker thread.
-  search->checkSearchParams(true);
+  search->checkSearchParams(true,sf);
 
   queuedSearchId = 0;
   queuedOnMove = nullptr;
@@ -271,7 +272,8 @@ void AsyncBot::analyzeAsync(
   double sf,
   double callbackPeriod,
   double firstCallbackAfter,
-  const std::function<void(const Search* search)>& callback
+  const std::function<void(const Search* search)>& callback,
+  const std::function<void(const Search* search)>& onComplete
 ) {
   std::unique_lock<std::mutex> lock(controlMutex);
   stopAndWaitAlreadyLocked(lock);
@@ -281,7 +283,7 @@ void AsyncBot::analyzeAsync(
 
   if(movePla != search->rootPla)
     search->setPlayerAndClearHistory(movePla);
-  search->checkSearchParams(false);
+  search->checkSearchParams(false,sf);
 
   queuedSearchId = 0;
   queuedOnMove = nullptr;
@@ -293,6 +295,8 @@ void AsyncBot::analyzeAsync(
   analyzeCallbackPeriod = callbackPeriod;
   analyzeFirstCallbackAfter = firstCallbackAfter;
   analyzeCallback = callback;
+  if(search->searchParams.useGumbel)
+    analyzeCompleteCallback = onComplete ? onComplete : callback;
   searchBegunCallback = nullptr;
   lock.unlock();
   threadWaitingToSearch.notify_all();
@@ -330,7 +334,7 @@ void AsyncBot::genMoveAsyncAnalyze(
 
   if(movePla != search->rootPla)
     search->setPlayerAndClearHistory(movePla);
-  search->checkSearchParams(false);
+  search->checkSearchParams(false,sf);
 
   queuedSearchId = searchId;
   queuedOnMove = onMove;
@@ -428,6 +432,8 @@ void AsyncBot::internalSearchThreadLoop() {
     double firstCallbackAfter = analyzeFirstCallbackAfter;
     //Make local copies just in case, to simplify thread reasoning for the member fields
     std::function<void(const Search*)> analyzeCallbackLocal = analyzeCallback;
+    std::function<void(const Search*)> onComplete;
+    onComplete.swap(analyzeCompleteCallback);
     std::function<void()> searchBegunCallbackLocal = searchBegunCallback;
     lock.unlock();
 
@@ -531,6 +537,13 @@ void AsyncBot::internalSearchThreadLoop() {
       lock.unlock();
       callbackLoopThread.join();
       if(!error) error = callbackError;
+    }
+
+    // No concurrent report, and no control lock held while writing to a client.
+    // genMoveAnalyze and JSON analysis already deliver their own final result.
+    if(!error && onComplete && !shouldStopNow.load()) {
+      try { onComplete(search); }
+      catch(...) { error = std::current_exception(); }
     }
 
     lock.lock();
