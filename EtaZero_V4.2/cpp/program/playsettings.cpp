@@ -24,6 +24,21 @@ PlaySettings::PlaySettings()
 PlaySettings::~PlaySettings()
 {}
 
+void PlaySettings::validateSelfplayBudget(const SearchParams& params) const {
+  // PUCT training targets require a visited edge in addition to the root evaluation.
+  // Cheap searches still extract a policy even if their initial target weight is zero.
+  if(!forSelfPlay || params.useGumbel)
+    return;
+  if(params.maxVisits < 2)
+    throw ConfigParsingError("PUCT selfplay requires maxVisits >= 2");
+  if(params.maxPlayouts < 2)
+    throw ConfigParsingError("PUCT selfplay requires maxPlayouts >= 2");
+  if(cheapSearchProb > 0 && cheapSearchVisits < 2)
+    throw ConfigParsingError("PUCT selfplay requires cheapSearchVisits >= 2 when cheapSearchProb > 0");
+  if(reduceVisits && reducedVisitsMin < 2)
+    throw ConfigParsingError("PUCT selfplay requires reducedVisitsMin >= 2 when reduceVisits is enabled");
+}
+
 static void rejectKomiCompensation(ConfigParser& cfg) {
   for(const char* key : {"estimateLeadVisits", "estimateLeadProb"}) {
     if(cfg.contains(key))
@@ -114,7 +129,10 @@ PlaySettings PlaySettings::loadForSelfplay(ConfigParser& cfg, bool /*isDistribut
   playSettings.cheapSearchTargetWeight = cfg.getFloat("cheapSearchTargetWeight",0.0f,1.0f);
   playSettings.reduceVisits = cfg.getBool("reduceVisits");
   playSettings.reduceVisitsThreshold = cfg.getDouble("reduceVisitsThreshold",0.0,0.999999);
-  playSettings.reduceVisitsThresholdLookback = cfg.getInt("reduceVisitsThresholdLookback",0,1000);
+  if(playSettings.reduceVisits)
+    playSettings.reduceVisitsThresholdLookback = cfg.getInt("reduceVisitsThresholdLookback",1,1000);
+  else if(cfg.contains("reduceVisitsThresholdLookback"))
+    playSettings.reduceVisitsThresholdLookback = cfg.getInt("reduceVisitsThresholdLookback");
   playSettings.reducedVisitsMin = cfg.getInt("reducedVisitsMin",1,10000000);
   playSettings.reducedVisitsWeight = cfg.getFloat("reducedVisitsWeight",0.0f,1.0f);
   playSettings.policySurpriseDataWeight = cfg.getDouble("policySurpriseDataWeight",0.0,1.0);

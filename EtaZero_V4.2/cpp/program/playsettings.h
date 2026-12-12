@@ -5,6 +5,8 @@
 #include "../search/searchprint.h"
 #include "balancedopening.h"
 
+struct SearchParams;
+
 struct PlaySettings {
   BalancedOpening::Settings balancedOpening;
   //Play a bunch of mostly policy-distributed moves at the start to initialize a game.
@@ -110,6 +112,7 @@ struct PlaySettings {
 
   PlaySettings();
   ~PlaySettings();
+  void validateSelfplayBudget(const SearchParams& params) const;
 
   static PlaySettings loadForMatch(ConfigParser& cfg);
   static PlaySettings loadForGatekeeper(ConfigParser& cfg);
