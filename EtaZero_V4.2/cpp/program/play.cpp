@@ -1707,7 +1707,7 @@ FinishedGameData* Play::runGame(
 
   //Main play loop
   for(int i = 0; i<maxMovesPerGame; i++) {
-    if(doEndGameIfAllPassAlive)
+    if(doEndGameIfAllPassAlive && !hist.isGameFinished)
       hist.endGameIfAllPassAlive(board);
     if(hist.isGameFinished)
       break;
@@ -1830,7 +1830,7 @@ FinishedGameData* Play::runGame(
     hist.makeBoardMoveAssumeLegal(board,loc,pla,NULL);
 
     //Check for resignation
-    if(playSettings.allowResignation && historicalMctsWinLossValues.size() >= playSettings.resignConsecTurns) {
+    if(!hist.isGameFinished && playSettings.allowResignation && historicalMctsWinLossValues.size() >= playSettings.resignConsecTurns) {
       //Play at least some moves no matter what
       int minTurnForResignation = 1 + board.x_size * board.y_size / 5;
       if(i >= minTurnForResignation) {
@@ -2457,6 +2457,11 @@ FinishedGameData* GameRunner::runGame(
   const std::function<void(const MatchPairer::BotSpec&, Search*)>& afterInitialization,
   const std::function<void(const Board&, const BoardHistory&, Player, Loc, const std::vector<double>&, const Search*)>& onEachMove
 ) {
+  // Initialization-only callers play no moves and extract no policy targets.
+  if(maxMovesPerGame > 0) {
+    playSettings.validateSelfplayBudget(bSpecB.baseParams);
+    playSettings.validateSelfplayBudget(bSpecW.baseParams);
+  }
   MatchPairer::BotSpec botSpecB = bSpecB;
   MatchPairer::BotSpec botSpecW = bSpecW;
 
