@@ -8,10 +8,12 @@
 
 FirstExploreEval::FirstExploreEval()
   :avgWinLoss(0.0f),
+   avgNoResult(0.0f),
    cacheWeight(0.0f)
 {}
-FirstExploreEval::FirstExploreEval(float avgWL, float w)
+FirstExploreEval::FirstExploreEval(float avgWL, float avgNR, float w)
   :avgWinLoss(avgWL),
+   avgNoResult(avgNR),
    cacheWeight(w)
 {}
 
@@ -76,13 +78,16 @@ void EvalCacheTable::update(Hash128 graphHash, const SearchNode* node, int64_t e
       break;
 
     int64_t childNumVisits = child->stats.visits.load(std::memory_order_acquire);
-    float childWinLossAvg = (float)(child->stats.winLossValueAvg.load(std::memory_order_acquire));
     Loc moveLoc = children[i].getMoveLocRelaxed();
     if(childNumVisits >= evalCacheMinVisits) {
       float childCacheWeight = (float)childNumVisits;
       FirstExploreEval& eval = newEntry->firstExploreEvals[moveLoc];
       if(childCacheWeight >= eval.cacheWeight) {
-        eval = FirstExploreEval(childWinLossAvg,childCacheWeight);
+        eval = FirstExploreEval(
+          (float)child->stats.winLossValueAvg.load(std::memory_order_acquire),
+          (float)child->stats.noResultValueAvg.load(std::memory_order_acquire),
+          childCacheWeight
+        );
       }
     }
   }

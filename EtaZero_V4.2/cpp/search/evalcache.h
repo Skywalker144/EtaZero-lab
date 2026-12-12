@@ -8,9 +8,10 @@
 
 struct FirstExploreEval {
   float avgWinLoss;
+  float avgNoResult;
   float cacheWeight;
   FirstExploreEval();
-  FirstExploreEval(float avgWinLoss, float cacheWeight);
+  FirstExploreEval(float avgWinLoss, float avgNoResult, float cacheWeight);
 };
 
 struct SearchNode;
