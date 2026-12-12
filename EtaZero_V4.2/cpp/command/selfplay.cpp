@@ -109,11 +109,20 @@ int MainCmds::selfplay(const vector<string>& args) {
   const bool useMuZero = cfg.contains("useMuZero") && cfg.getBool("useMuZero");
   if(useMuZero && switchNetsMidGame)
     throw StringError("MuZero selfplay requires switchNetsMidGame=false; bundles change between games");
-  const SearchParams baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
 
   //Initialize object for randomizing game settings and running games
   const bool isDistributed = false;
-  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+  SearchParams baseParams;
+  PlaySettings playSettings;
+  try {
+    baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
+    playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+    playSettings.validateSelfplayBudget(baseParams);
+  }
+  catch(const IOError& error) {
+    cerr << "Invalid selfplay configuration: " << error.what() << endl;
+    return 1;
+  }
   GameRunner* gameRunner = new GameRunner(cfg, playSettings, logger);
   const Rules::Game game = gameRunner->getGameInitializer()->getGame();
   const bool xiangqi = game == Rules::Game::XIANGQI;
