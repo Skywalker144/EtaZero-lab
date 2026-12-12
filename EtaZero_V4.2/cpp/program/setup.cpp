@@ -993,6 +993,12 @@ vector<SearchParams> Setup::loadParams(
     if(setupFor == SETUP_FOR_DISTRIBUTED)
       cfg.markAllKeysUsedWithPrefix("mutexPoolSize");
 
+    // GTP parses partial kata-set-params patches here. JSON requests can
+    // supply a top-level maxVisits. Both validate the fully merged parameters.
+    if(setupFor != SETUP_FOR_GTP && setupFor != SETUP_FOR_ANALYSIS && setupFor != SETUP_FOR_BENCHMARK) {
+      if(const char* error = params.getGumbelBudgetError(false))
+        throw ConfigParsingError(error);
+    }
     paramss.push_back(params);
   }
 
