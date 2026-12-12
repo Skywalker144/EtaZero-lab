@@ -47,7 +47,7 @@ def check_gtp(config, model='/dev/null'):
         'kata-analyze B 0',
         'kata-set-param visitCapContemptPla W',
         'kata-search_analyze B 0 rootInfo true',
-        'kata-set-param ponderingEnabled true',
+        'kata-set-params {"ponderingEnabled":true,"maxVisitsPondering":96}',
         'genmove B', 'stop',  # The new white root is explicitly capped.
         'kata-set-param visitCapContemptPla B',
         'kata-search_analyze W 0 rootInfo true', 'quit']
