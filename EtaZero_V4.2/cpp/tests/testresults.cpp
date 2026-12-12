@@ -9,7 +9,96 @@
 #include "../program/setup.h"
 #include "../program/play.h"
 
+#include <cstring>
 #include <memory>
+
+struct TestResultUtility {
+  static void check(NNEvaluator* nn, Logger& logger) {
+    SearchParams params;
+    params.numVirtualLossesPerThread = 1;
+    params.fpuLossProp = params.rootFpuLossProp = 1;
+    params.lcbStdevs = 2;
+    Search search(params,nn,&logger,"utility-bounds");
+    Board board(7,7);
+    const Loc move = Location::getLoc(0,0,7);
+    std::vector<float> policy(search.getPolicyBufferSize(),0.0f);
+    auto exact = [](double value, double expected) {
+      testAssert(std::memcmp(&value,&expected,sizeof(double)) == 0);
+    };
+    for(Player pla : {P_WHITE,P_BLACK}) {
+      SearchNode parent(pla,false,0,Hash128()), child(getOpp(pla),false,0,Hash128());
+      parent.stats.visits.store(1);
+      parent.stats.weightSum.store(1);
+      child.stats.visits.store(1);
+      child.stats.weightSum.store(1);
+      child.stats.weightSqSum.store(1);
+      child.stats.utilitySqAvg.store(0.25);
+      child.virtualLosses.store(1);
+      auto checkBounds = [&](Rules rules, double wl, double nr, double lower, double upper, double halfWidth) {
+        search.setPosition(pla,board,BoardHistory(board,pla,rules,0,BoardHistoryModes()));
+        search.searchParams.winLossUtilityFactor = wl;
+        search.searchParams.noResultUtilityForWhite = nr;
+        const double worst = pla == P_WHITE ? lower : upper;
+        double mean,weight,stdev;
+        for(bool root : {false,true})
+          exact(search.getFpuValueForChildrenAssumeVisited(parent,pla,root,0,mean,weight,stdev),worst);
+        // With one visit, one virtual loss and zero exploration, the penalty has weight 1/2.
+        double selection = search.getExploreSelectionValueOfChild(
+          parent,policy.data(),&child,move,0,1,1,0,0,1,false,1,true,nullptr);
+        exact(selection,worst == 0 ? 0.0 : (pla == P_WHITE ? worst : -worst)*0.5);
+        double lcb, radius;
+        search.getSelfUtilityLCBAndRadiusZeroVisits(lcb,radius);
+        exact(radius,4*halfWidth);
+        exact(lcb,-4*halfWidth);
+        // ESS=1 adds one prior sample with variance R^2, giving ESS=2.
+        search.getSelfUtilityLCBAndRadius(parent,&child,1,lcb,radius);
+        double expected = 2 * std::sqrt((0.25 + 0.5*halfWidth*halfWidth)/2);
+        exact(radius,expected);
+        exact(lcb,-expected);
+      };
+      Rules simple = Rules::getTrompTaylorish();
+      simple.koRule = Rules::KO_SIMPLE;
+      Rules territory = Rules::getTrompTaylorish();
+      territory.scoringRule = Rules::SCORING_TERRITORY;
+      for(double nr : {-1.0,-0.8,0.0,0.8,1.0})
+        checkBounds(simple,1,nr,-1,1,1);
+      checkBounds(simple,0.2,-0.8,-0.8,0.2,0.5);
+      checkBounds(territory,0.2,0.8,-0.2,0.8,0.5);
+      checkBounds(simple,0,1,0,1,0.5);
+      checkBounds(simple,0,-1,-1,0,0.5);
+      checkBounds(simple,0,0,0,0,0);
+      checkBounds(Rules::getTrompTaylorish(),0.25,1,-0.25,0.25,0.25);
+      checkBounds(Rules::forGame(Rules::Game::HEX),0.25,-1,-0.25,0.25,0.25);
+    }
+  }
+
+  static void checkFirstExplore(Search& search, const std::shared_ptr<EvalCacheEntry>& cached, Loc nrMove) {
+    // Equal priors and WL. A change in the NR coefficient must reverse the cache preference.
+    const Loc drawMove = Location::getLoc(0,0,7);
+    cached->firstExploreEvals[drawMove] = FirstExploreEval(0,0,1);
+    SearchNode node(P_WHITE,false,0,Hash128());
+    node.evalCacheEntry = cached;
+    node.initializeChildren();
+    node.state.store(SearchNode::STATE_EXPANDED0);
+    node.stats.visits.store(1);
+    node.stats.weightSum.store(1);
+    auto output = std::make_shared<NNOutput>();
+    std::fill(output->policyProbs,output->policyProbs+NNPos::MAX_NN_POLICY_SIZE,-1);
+    output->policyProbs[search.getPos(drawMove)] = output->policyProbs[search.getPos(nrMove)] = 0.5f;
+    node.storeNNOutputIfNull(new std::shared_ptr<NNOutput>(output));
+    search.setAvoidMoveUntilByLoc({},{});
+    search.searchParams.useEvalCache = true;
+    SearchThread thread(0,search);
+    for(double nr : {-0.8,0.8}) {
+      search.searchParams.noResultUtilityForWhite = nr;
+      int count, index;
+      Loc selected;
+      bool countVisit;
+      search.selectBestChildToDescend(thread,node,node.state.load(),count,index,selected,countVisit,false);
+      testAssert(selected == (nr > 0 ? nrMove : drawMove));
+    }
+  }
+};
 
 namespace {
 void near(double actual, double expected) { testAssert(std::fabs(actual-expected) < 1e-6); }
@@ -337,13 +426,45 @@ void futurePositionTargets() {
   }
 }
 
+void finishedGameKeepsResult(NNEvaluator* nn, Logger& logger) {
+  Board board = Board::parseBoard(5,5,"xxxxx\nx.x.x\nxxxxx\nxxxxx\nxxxxx\n");
+  BoardHistory hist(board,P_WHITE,Rules::getTrompTaylorish(),0,BoardHistoryModes());
+  hist.endGameIfAllPassAlive(board);
+  testAssert(hist.isGameFinished && hist.winner == P_BLACK);
+  MatchPairer::BotSpec spec;
+  spec.botIdx = 0;
+  spec.nnEval = nn;
+  spec.baseParams.maxVisits = 1;
+  PlaySettings settings;
+  settings.allowResignation = true;
+  OtherGameProperties props;
+  Rand rand("finished-position");
+  for(bool wasResignation : {false,true}) {
+    hist.setWinnerByResignation(P_WHITE);
+    if(!wasResignation) {
+      hist.isNoResult = true;
+      hist.isResignation = false;
+      hist.winner = C_EMPTY;
+    }
+    auto game = std::unique_ptr<FinishedGameData>(Play::runGame(
+      board,P_WHITE,hist,0,spec,spec,"finished-search",true,true,logger,false,false,
+      1,[]() noexcept { return false; },nullptr,settings,props,rand,nullptr,nullptr
+    ));
+    testAssert(game->endHist.isResignation == wasResignation);
+    testAssert(game->endHist.isNoResult == !wasResignation);
+    testAssert(game->endHist.winner == hist.winner && !game->endHist.isScored);
+  }
+}
+
 void searchResults() {
   NeuralNet::globalInitialize();
   Logger logger(nullptr,false,false,false);
   auto nn = std::unique_ptr<NNEvaluator>(TestSearchCommon::startNNEval("/dev/null",logger,"four-results",7,7,0,true,false,false,true,false));
   passingRulesAndSearch(nn.get(),logger);
   fixedKomiGames(nn.get(),logger);
+  finishedGameKeepsResult(nn.get(),logger);
   randomizedNoResultUtility(logger);
+  TestResultUtility::check(nn.get(),logger);
   SearchParams params;
   params.maxVisits = 64;
   for(int threads : {1,3}) for(bool graph : {false,true}) for(double nrUtility : {-0.6,0.0,0.6}) {
@@ -426,6 +547,15 @@ void searchResults() {
     near(copied.whiteLossProb,.15); near(copied.whiteNoResultProb,.15);
     ReportedSearchValues mixed(0.1,0.4,0.3,0.1,1,1);
     near(mixed.winValue,0.2); near(mixed.lossValue,0.1); near(mixed.drawValue,0.4); near(mixed.noResultValue,0.3);
+    if(graph && threads == 1) {
+      EvalCacheTable parentCache(2);
+      parentCache.update(Hash128(),search.rootNode,1);
+      auto parent = parentCache.find(Hash128());
+      const auto& first = parent->firstExploreEvals.at(finalMove);
+      near(first.avgWinLoss,0);
+      near(first.avgNoResult,1);
+      TestResultUtility::checkFirstExplore(search,parent,finalMove);
+    }
   }
   nn.reset();
   NeuralNet::globalCleanup();
@@ -445,21 +575,21 @@ void Tests::runFourResultTests() {
     near(output.whiteLossProb,1.0/3);
     near(output.whiteNoResultProb,0);
   }
-  for(Player candidate : {P_WHITE,P_BLACK}) {
+  for(Player candidate : {P_WHITE,P_BLACK}) for(double nr : {-0.6,0.6}) {
     BoardHistory finished;
     finished.isGameFinished = true;
     GatekeeperTally tally;
     finished.isNoResult = true;
-    tally.record(finished,candidate,0.6);
-    const double nrPoints = candidate == P_WHITE ? 0.8 : 0.2;
+    tally.record(finished,candidate,nr);
+    const double nrPoints = (candidate == P_WHITE) == (nr > 0) ? 0.8 : 0.2;
     near(tally.candidatePoints,nrPoints);
     finished.isNoResult = false;
     finished.winner = C_EMPTY;
-    tally.record(finished,candidate,0.6);
+    tally.record(finished,candidate,nr);
     near(tally.candidatePoints,nrPoints + 0.5);
     for(Player winner : {P_WHITE,P_BLACK}) {
       finished.winner = winner;
-      tally.record(finished,candidate,0.6);
+      tally.record(finished,candidate,nr);
     }
     testAssert(tally.games == 4 && tally.noResults == 1 && tally.draws == 1 && tally.wins == 1 && tally.losses == 1);
     near(tally.candidatePoints,nrPoints + 1.5);
