@@ -41,15 +41,35 @@ def weight_statistics(data):
             for h, lo, hi in zip(hashes, offsets[:-1], offsets[1:])]
 
 
+def _validate_roots(roots, offsets):
+    if roots.dtype != np.int64 or roots.ndim != 2 or roots.shape[1] != 2:
+        raise ValueError('Invalid MuZero root layout')
+    if np.any(roots[:, 0] < 0) or np.any(roots[:, 0] >= len(offsets)-1):
+        raise ValueError('MuZero root references an absent game')
+    lengths = np.diff(offsets) - 1
+    if np.any(roots[:, 1] < -1) or np.any(roots[:, 1] >= lengths[roots[:, 0]]):
+        raise ValueError('MuZero root references an absent main position')
+
+
 def replay_weight_mean(paths):
     """Call on the source shuffle's selected file window, before root subsampling."""
     games = {}
+    has_roots = has_main = False
     for path in paths:
         with np.load(path) as data:
+            # Roots can differ across shards containing the same full trajectory.
+            roots = data['muZeroRootNC']
             for identity, total, count in weight_statistics(data):
                 if identity in games and games[identity] != (total, count):
                     raise ValueError(f'Conflicting MuZero trajectory weights for game {identity}')
                 games[identity] = (total, count)
+            _validate_roots(roots, data['muZeroGameOffsets'])
+            has_roots |= len(roots) > 0
+            has_main |= bool(np.any(roots[:, 1] >= 0))
+    if not has_roots:
+        raise ValueError('MuZero replay window has no roots')
+    if not has_main:
+        return None
     total = math.fsum(value[0] for value in games.values())
     count = sum(value[1] for value in games.values())
     if count == 0 or total <= 0:
@@ -78,15 +98,11 @@ def expand_training_rows(data, unroll_steps):
     actions = data['muZeroActions']
     n = len(data['globalInputNC'])
     m = int(offsets[-1])
-    if (roots.dtype != np.int64 or roots.shape != (n, 2)
+    _validate_roots(roots, offsets)
+    if (len(roots) != n
             or finished.dtype != np.uint8 or finished.shape != (len(offsets)-1,)
             or np.any(finished > 1) or actions.dtype != np.int32 or actions.shape != (m,)):
         raise ValueError('Invalid MuZero root, endpoint, or action layout')
-    if np.any(roots[:, 0] < 0) or np.any(roots[:, 0] >= len(finished)):
-        raise ValueError('MuZero root references an absent game')
-    lengths = np.diff(offsets) - 1
-    if np.any(roots[:, 1] < -1) or np.any(roots[:, 1] >= lengths[roots[:, 0]]):
-        raise ValueError('MuZero root references an absent main position')
     for key in TARGETS:
         target = data[trajectory_key(key)]
         root = data[key]
@@ -173,6 +189,16 @@ def expand_training_rows(data, unroll_steps):
     return out
 
 
+def validate_mean_weight(mean_weight):
+    if mean_weight is not None and (not math.isfinite(mean_weight) or mean_weight <= 0):
+        raise ValueError('MuZero replay mean weight must be positive and finite')
+
+
+def _require_side_only(kinds):
+    if np.any(kinds[:, 1:] != INACTIVE):
+        raise ValueError('MuZero side-only snapshot has active future steps')
+
+
 def prepare_batch(data, mean_weight, rng, model_config, device, *, randomize_symmetries=True, history_matrices=None):
     """Prepare one shuffled view batch for unroll_loss, using the caller's RNG.
 
@@ -187,8 +213,7 @@ def prepare_batch(data, mean_weight, rng, model_config, device, *, randomize_sym
         apply_history_matrices, build_history_matrices, apply_symmetry, symmetry_transform, apply_xiangqi_history,
     )
 
-    if not math.isfinite(mean_weight) or mean_weight <= 0:
-        raise ValueError('MuZero replay mean weight must be positive and finite')
+    validate_mean_weight(mean_weight)
     kinds = data['muZeroStepKind']
     actions = data['muZeroActions'].astype(np.int64, copy=True)
     n, k = actions.shape
@@ -198,7 +223,10 @@ def prepare_batch(data, mean_weight, rng, model_config, device, *, randomize_sym
     if np.any(active[:, 1:] & ~active[:, :-1]):
         raise ValueError('MuZero inactive sequence cannot resume')
     weights = data['muZeroWeights'][:, 1:].copy()
-    weights = np.where(kinds[:, 1:] == REAL, weights / mean_weight, weights)
+    if mean_weight is None:
+        _require_side_only(kinds)
+    else:
+        weights = np.where(kinds[:, 1:] == REAL, weights / mean_weight, weights)
     spatial_shape = data['valueTargetsNCHW'].shape[-2:]
     h, w = spatial_shape
     if h != w:
@@ -293,8 +321,7 @@ def read_npz_muzero_data(npz_files, batch_size, pos_len, device, model_config, *
 
     if batch_size < 1 or unroll_steps < 1:
         raise ValueError('MuZero batch size and unroll length must be positive')
-    if not math.isfinite(mean_weight) or mean_weight <= 0:
-        raise ValueError('MuZero snapshot requires a positive replay mean weight')
+    validate_mean_weight(mean_weight)
     include_qvalues = model_config['version'] == 16 or (
         model_config['version'] >= 17 and bool(model_config.get('predict_q_values')))
     keys = ['binaryInputNCHWPacked', 'globalInputNC', *TARGETS[:-1]]
@@ -312,9 +339,15 @@ def read_npz_muzero_data(npz_files, batch_size, pos_len, device, model_config, *
         with np.load(path) as npz:
             if 'muZeroRootNC' in npz or 'muZeroStepKind' not in npz:
                 raise ValueError(f'{path}: MuZero reader requires a shuffled unroll view')
-            n = len(npz['globalInputNC'])
-            used = n // batch_size * batch_size
-            data = {key: npz[key][:used] for key in keys}
+            data = {key: npz[key] for key in keys}
+        n = len(data['globalInputNC'])
+        if mean_weight is None:
+            # Check the entire shard, including the resume prefix and incomplete tail.
+            if data['muZeroStepKind'].shape != (n, unroll_steps+1):
+                raise ValueError(f'{path}: invalid MuZero layout for muZeroStepKind')
+            _require_side_only(data['muZeroStepKind'])
+        used = n // batch_size * batch_size
+        data = {key: array[:used] for key, array in data.items()}
         shapes = {
             'binaryInputNCHWPacked': (used, spatial_channels, (pos_len**2+7)//8),
             'globalInputNC': (used, global_channels),

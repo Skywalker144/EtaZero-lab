@@ -49,8 +49,9 @@ from katago.train import checkpoint_runtime
 from katago.train import metric_history, stopping
 from katago.train import muzero_learner
 from katago.train.muzero_model import MuZeroModel, MuZeroConfig
-from katago.train.muzero_data import read_npz_muzero_data
-from katago.train.metrics_logging import accumulate_metrics, log_metrics, clear_metric_nonfinite
+from katago.train.muzero_data import read_npz_muzero_data, validate_mean_weight
+from katago.train.metrics_logging import (accumulate_metrics, log_metrics, clear_metric_nonfinite,
+                                           open_metrics_log, close_metrics_log, training_log_handlers)
 
 # Whether the validation pass may use flex attention, when the model is using it for training.
 # Set to 0 on platforms where the compiled eval-mode flex-attention graph crashes, see the
@@ -547,23 +548,8 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     # SET UP LOGGING -------------------------------------------------------------
 
     logging.root.handlers = []
-    if rank == 0:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(message)s",
-            handlers=[
-                logging.FileHandler(os.path.join(traindir,f"train{rank}.log"), mode="a"),
-                logging.StreamHandler()
-            ],
-        )
-    else:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(message)s",
-            handlers=[
-                logging.FileHandler(os.path.join(traindir,f"train{rank}.log"), mode="a"),
-            ],
-        )
+    logging.basicConfig(level=logging.INFO, format="%(message)s",
+                        handlers=training_log_handlers(os.path.join(traindir,f"train{rank}.log"), rank))
     np.set_printoptions(linewidth=150)
 
     logging.info(str(sys.argv))
@@ -1487,6 +1473,12 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     train_rng = np.random.default_rng() if world_size == 1 else None
     val_rng = np.random.default_rng() if world_size == 1 else None
 
+    def muzero_metadata(snapshot):
+        if snapshot.get("muzero_unroll_steps", 0) < 1 or "muzero_weight_mean" not in snapshot:
+            raise ValueError("MuZero learner requires a MuZero shuffle snapshot")
+        validate_mean_weight(snapshot["muzero_weight_mean"])
+        return snapshot
+
     def read_batches(files, *, validation=False, **reader_args):
         if not is_muzero:
             return data_processing_pytorch.read_npz_training_data(files, rng=val_rng if validation else train_rng, **reader_args)
@@ -1496,7 +1488,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
             if not os.path.exists(val_json):
                 raise ValueError("MuZero validation data requires its own shuffle metadata val.json")
             with open(val_json) as f:
-                snapshot = json.load(f)
+                snapshot = muzero_metadata(json.load(f))
         return read_npz_muzero_data(
             files, reader_args["batch_size"], pos_len, device, model_config,
             unroll_steps=snapshot["muzero_unroll_steps"], mean_weight=snapshot["muzero_weight_mean"],
@@ -1530,7 +1522,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
             trainingdatagenerator.restore_data_dir(os.path.join(last_curdatadir, 'train'))
         if is_muzero:
             with open(os.path.join(last_curdatadir, 'train.json')) as f:
-                muzero_snapshot.update(json.load(f))
+                muzero_snapshot.update(muzero_metadata(json.load(f)))
 
     def maybe_reload_training_data():
         nonlocal last_curdatadir
@@ -1583,10 +1575,8 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                                     and datainfo["range"] == [train_state.get("window_start_data_row_idx"),
                                                               train_state.get("total_num_data_rows")])
                     if is_muzero:
-                        if datainfo.get("muzero_unroll_steps", 0) < 1 or datainfo.get("muzero_weight_mean", 0) <= 0:
-                            raise ValueError("MuZero learner requires a MuZero shuffle snapshot")
                         muzero_snapshot.clear()
-                        muzero_snapshot.update(datainfo)
+                        muzero_snapshot.update(muzero_metadata(datainfo))
                     elif "muzero_unroll_steps" in datainfo:
                         raise ValueError("AlphaZero learner cannot consume a MuZero snapshot")
 
@@ -1698,12 +1688,9 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
         return None
 
     # METRICS -----------------------------------------------------------------------------------
-    if rank == 0:
-        train_metrics_out = open(os.path.join(traindir,"metrics_train.json"),"a")
-        val_metrics_out = open(os.path.join(traindir,"metrics_val.json"),"a")
-    else:
-        train_metrics_out = open(os.path.join(traindir,f"metrics_train_rank{rank}.json"),"a")
-        val_metrics_out = open(os.path.join(traindir,f"metrics_val_rank{rank}.json"),"a")
+    suffix = "" if rank == 0 else f"_rank{rank}"
+    train_metrics_out = open_metrics_log(os.path.join(traindir,f"metrics_train{suffix}.json"))
+    val_metrics_out = open_metrics_log(os.path.join(traindir,f"metrics_val{suffix}.json"))
 
     if rank == 0:
         metric_history.record_resume(traindir, resume_log_offsets, train_state['global_step_samples'],
@@ -1793,15 +1780,15 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     # file, advancing an optimizer/epoch/SWA clock, or performing any forward.
     if initialize_only:
         save(ddp_model, swa_model, optimizer, metrics_obj, running_metrics, train_state, last_val_metrics)
-        train_metrics_out.close()
-        val_metrics_out.close()
+        close_metrics_log(train_metrics_out)
+        close_metrics_log(val_metrics_out)
         safe_exit(barrier,0)
 
     def pause_training(reason='Outer sample budget reached'):
         logging.info(reason + '; preserving unfinished epoch and Lookahead state')
         save(ddp_model, swa_model, optimizer, metrics_obj, running_metrics, train_state, last_val_metrics)
-        train_metrics_out.close()
-        val_metrics_out.close()
+        close_metrics_log(train_metrics_out)
+        close_metrics_log(val_metrics_out)
         safe_exit(barrier, 0)
 
     if epoch_files is not None:
@@ -2128,7 +2115,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     timediff = t1 - last_train_stats_time
                     last_train_stats_time = t1
                     metrics["time_since_last_print"] = timediff
-                    log_metrics(running_metrics["sums"], running_metrics["weights"], metrics, train_metrics_out)
+                    train_metrics_out = log_metrics(running_metrics["sums"], running_metrics["weights"], metrics, train_metrics_out)
 
                 # Update LR more frequently at the start for smoother warmup ramp and wd adjustment
                 if train_state["global_step_samples"] <= 200000000 and batch_count_this_epoch % 5 == 0:
@@ -2291,7 +2278,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     last_val_metrics["sums"] = dict(val_metric_sums)
                     last_val_metrics["weights"] = dict(val_metric_weights)
                     if val_samples:
-                        log_metrics(val_metric_sums, val_metric_weights, metrics, val_metrics_out)
+                        val_metrics_out = log_metrics(val_metric_sums, val_metric_weights, metrics, val_metrics_out)
                     else:
                         logging.info('Validation processed zero complete samples')
                     t1 = time.perf_counter()
@@ -2366,8 +2353,8 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 # only so it must not trigger the optimizer-state collective.
                 save(ddp_model, swa_model, optimizer, metrics_obj, running_metrics, train_state, last_val_metrics, path=os.path.join(longterm_checkpoints_dir,f"{dated_name}.ckpt"), skip_optimizer=True)
 
-    train_metrics_out.close()
-    val_metrics_out.close()
+    close_metrics_log(train_metrics_out)
+    close_metrics_log(val_metrics_out)
 
     safe_exit(barrier,0)
 
