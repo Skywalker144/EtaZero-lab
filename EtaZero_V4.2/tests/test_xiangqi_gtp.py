@@ -204,7 +204,7 @@ def check_live_controls(tmp_path, config, model='/dev/null'):
 @pytest.mark.parametrize('gumbel', [False, True])
 def test_native_clock_ponder_analysis_and_cancellation(tmp_path, gumbel):
     config = config_for_gtp(tmp_path/'live.cfg', gumbel=gumbel,
-        maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true')
+        maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true', maxVisitsPondering=256)
     check_live_controls(tmp_path, config)
 
 
@@ -213,5 +213,5 @@ def test_native_clock_ponder_analysis_and_cancellation(tmp_path, gumbel):
 def test_latent_clock_ponder_analysis_and_cancellation(tmp_path, gumbel):
     model = bundle_for(tmp_path/'model')
     config = config_for_gtp(tmp_path/'live.cfg', muzero=True, gumbel=gumbel, random=False,
-        cudaUseFP16='true', maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true')
+        cudaUseFP16='true', maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true', maxVisitsPondering=256)
     check_live_controls(tmp_path, config, model)
