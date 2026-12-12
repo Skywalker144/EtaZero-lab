@@ -26,13 +26,13 @@ V4 按环境、网络、搜索、自对弈、训练和运行调度拆分配置�
 
 `baseline_gaz` 继承 `baseline_az` 并引入共享的 [Gumbel 搜索配置](../configs/algorithms/gumbel.cfg)。`baseline_mz` 继承公共参数，独立定义 MuZero 网络、搜索和展开数据文件大小；`baseline_gmz` 继承 `baseline_mz`，再引入同一份 Gumbel 搜索配置。这样不会用普通网络或普通样本文件大小覆盖 MuZero。普通 baseline 不保留未启用的 MuZero 网络或 Gumbel 模板。
 
-四个 `*_go` 完全继承各自 baseline。四个 `*_gomoku` 共用 [Freestyle 环境](../configs/games/gomoku/env.cfg)：15 路画布，11–15 路棋盘分布；`az_gomoku` 另保留已经确认的五子棋搜索、开局和回放参数。四个 `*_hex` 共用 [Hex 环境](../configs/games/hex/env.cfg) 中显式定义的 9–19 路方盘权重与 19 路画布，以及 [Hex 搜索与开局配置](../configs/games/hex/selfplay.cfg)；Hex 和象棋的 `replay_ratio` 分别集中在 [Hex run.cfg](../configs/games/hex/run.cfg) 与 [象棋 run.cfg](../configs/games/xiangqi/run.cfg)，各算法的 `run.cfg` 先 include 算法 baseline，再 include 对应棋类配置。象棋的 `selfplay.cfg` 先继承算法 baseline，再加载 [象棋搜索配置](../configs/games/xiangqi/selfplay.cfg)，覆盖搜索预算、cheap search、温度半衰期与 NR 随机化。未覆盖字段继续继承 baseline；实际数值以 include 和 `.local` 展开后的配置为准。独立的小规模检查使用 `configs/checks/`。
+四个 `*_go` 完全继承各自 baseline。四个 `*_gomoku` 共用 [Freestyle 环境](../configs/games/gomoku/env.cfg)：15 路画布，11–15 路棋盘分布；`az_gomoku` 另保留已经确认的五子棋搜索、开局和回放参数。四个 `*_hex` 共用 [Hex 环境](../configs/games/hex/env.cfg) 中显式定义的 9–19 路方盘权重与 19 路画布，以及 [Hex 开局与温度配置](../configs/games/hex/selfplay.cfg)；Hex 和象棋的 `replay_ratio` 分别集中在 [Hex run.cfg](../configs/games/hex/run.cfg) 与 [象棋 run.cfg](../configs/games/xiangqi/run.cfg)，各算法的 `run.cfg` 先 include 算法 baseline，再 include 对应棋类配置。四个象棋入口共用[温度半衰期和 NR 设置](../configs/games/xiangqi/selfplay.cfg)。仅 AZ 和 MZ 入口在算法 baseline 之后加载 [Hex PUCT 预算](../configs/games/hex/puct_search.cfg)或[象棋 PUCT 预算](../configs/games/xiangqi/puct_search.cfg)。未覆盖字段继续继承 baseline；实际数值以 include 和 `.local` 展开后的配置为准。独立的小规模检查使用 `configs/checks/`。
 
 Hex 的 `chosenMoveTemperatureHalflife=15`，象棋为 40；实际半衰期为该值乘以 `sqrt(棋盘面积)/19`，象棋约为 20 个单方着手。该参数也控制根 policy 温度的衰减。普通 AZ/MuZero 自对弈启用根 Dirichlet 噪声，总浓度 10.83、混合权重 0.25；总浓度是各有效动作 α 的和，不是逐动作 α。继承的 KataGo 机制会在零训练权重的 cheap search 中临时关闭根噪声，保留完整训练搜索的噪声。当前 Gumbel 直接按自身规则出手，且两端 chosen 温度均为 0，继承的 half-life 不影响其出手。
 
 所有算法的根多对称采样上限统一继承 `rootNumSymmetriesToSample=4`；实际数量是 `min(4, 该棋类支持的对称数)`。围棋／五子棋取 4，Hex／象棋取 2。MuZero 平均多对称的根预测输出，后续 latent 搜索保留其中一个采样朝向，不对 latent 张量直接求平均。
 
-Gumbel 的基础配方来自 [共享搜索配置](../configs/algorithms/gumbel.cfg)：访问预算包含一次根初始化，余量用于动作访问；该基础配方关闭 cheap search、reduce visits、LCB 和 forced playouts。棋类配置可在后续 include 中覆盖预算与 cheap search，尤其不能把基础配方的访问数和 cheap search 开关当作 Hex、象棋入口的最终值。请查看各入口解析后的 `selfplay.resolved.cfg`。目录配置会拒绝与路线冲突的显式设置，例如 MuZero 的非零 SVB 或 Gumbel 自对弈的图搜索。`rootNoiseEnabled=true` 在这里启用 Gumbel 噪声，不添加 Dirichlet 噪声。cheap search 与非对称搜索预算还可能改变实际访问数，配置的 `maxVisits` 不等于每步固定的动作访问数。算法组合边界见 [Gumbel 搜索](gumbel.md)。
+Gumbel 的基础配方来自 [共享搜索配置](../configs/algorithms/gumbel.cfg)：访问预算包含一次根初始化，余量用于动作访问；该基础配方关闭 cheap search、reduce visits、LCB 和 forced playouts。四个棋类的 GAZ 和 GMZ 入口统一使用 `maxVisits=33`、`cheapSearchProb=0`、`cheapSearchVisits=32`。请查看各入口解析后的 `selfplay.resolved.cfg`。目录配置会拒绝与路线冲突的显式设置，例如 MuZero 的非零 SVB 或 Gumbel 自对弈的图搜索。`rootNoiseEnabled=true` 在这里启用 Gumbel 噪声，不添加 Dirichlet 噪声。cheap search 与非对称搜索预算还可能改变实际访问数，配置的 `maxVisits` 不等于每步固定的动作访问数。算法组合边界见 [Gumbel 搜索](gumbel.md)。
 
 MuZero 两种算法保留 shuffle 输出文件约 8192 行、桶约 65536 行。MuZero 需要连续未来位置，shuffle 会从轨迹构造展开训练样本；增大文件行数会同时增加物化和读取展开字段的内存，不能直接照搬普通 AlphaZero 的文件大小。数据语义见 [MuZero 网络与展开训练](muzero.md)。
 
@@ -48,6 +48,8 @@ MuZero 两种算法保留 shuffle 输出文件约 8192 行、桶约 65536 行。
 - `shuffle.cfg`：`[replay]`、`[workers]`、`[output]`、`[filtering]`。
 
 `[search]` 集中放置 `maxVisits`、`cheapSearchVisits`、`cheapSearchProb`、`cheapSearchTargetWeight` 和 `numSearchThreads`，完整搜索与低预算搜索可以在同一处修改。
+
+PUCT 自对弈生成策略目标至少需要访问一条根边，因此 `maxVisits` 和 `maxPlayouts` 均须至少为 2。`cheapSearchProb > 0` 时，`cheapSearchVisits` 也须至少为 2，即使 `cheapSearchTargetWeight = 0`。`reduceVisits = true` 时，`reduceVisitsThresholdLookback` 至少为 1，PUCT 自对弈的 `reducedVisitsMin` 至少为 2。
 
 这些分组只组织阅读，仍分别合并到该文件的原生参数集合，原来的 `[selfplay]`、`[search]`、`[train]`、`[shuffle]` 也可以用于覆盖。include 和 `.local` 的覆盖顺序不变，同一文件跨分组重复定义同一个原生键也会报错。`[agent]` 和仅在 Gumbel 算法生效的 `[gumbel]` 保留各自的语义，不参与普通分组合并。
 
