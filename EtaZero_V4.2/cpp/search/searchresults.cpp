@@ -1037,8 +1037,21 @@ void Search::getAnalysisData(
     }
     numChildren = (int)children.size();
 
-    if(numChildren <= 0)
+    if(numChildren <= 0) {
+      // A one-visit Gumbel search can report the allowed SH winner as an
+      // unvisited move. Keep the normal JSON list of allocated edges empty.
+      if(minMovesToTryToGet > 0 && &node == rootNode && searchParams.useGumbel) {
+        Loc move = getGumbelMove(true);
+        if(move != Board::NULL_LOC) {
+          const double utility = node.stats.utilityAvg.load();
+          const double prior = node.getNNOutput()->getPolicyProbsMaybeNoised()[getPos(move)];
+          buf.push_back(getAnalysisDataOfSingleChild(
+            NULL,0,scratchLocs,scratchValues,move,prior,utility,utility,node.stats.winLossValueAvg.load(),maxPVDepth
+          ));
+        }
+      }
       return;
+    }
     assert(numChildren <= getPolicyBufferSize());
 
     const bool alwaysComputeLcb = true;
@@ -1124,7 +1137,7 @@ void Search::getAnalysisData(
     for(int i = 0; i<numChildren; i++) {
       totalChildWeight += statsBuf[i].weightAdjusted;
     }
-    if(searchParams.useNoisePruning) {
+    if(searchParams.shouldUseNoisePruning(&node == rootNode)) {
       SearchPolicyBuffer<double> policyProbsBufStorage(getPolicyBufferSize());
       double* policyProbsBuf = policyProbsBufStorage.data();
       for(int i = 0; i<numChildren; i++)
@@ -1503,7 +1516,7 @@ void Search::getShallowAverageShorttermWLErrorHelper(
       totalChildWeight += statsBuf[i].weightAdjusted;
     }
     const float* policyProbs = nnOutput->getPolicyProbsMaybeNoised();
-    if(searchParams.useNoisePruning) {
+    if(searchParams.shouldUseNoisePruning(node == rootNode)) {
       for(int i = 0; i<numChildren; i++)
         policyProbsBuf[i] = std::max(1e-30, (double)policyProbs[getPos(statsBuf[i].prevMoveLoc)]);
       totalChildWeight = pruneNoiseWeight(statsBuf, numChildren, totalChildWeight, policyProbsBuf);
