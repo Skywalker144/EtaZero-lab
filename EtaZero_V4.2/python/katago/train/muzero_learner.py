@@ -140,14 +140,16 @@ class MuZeroForward(nn.Module):
                 # Inactive future steps contribute zero forward supervision;
                 # the backward-only 1/K scale is not applied to this observation.
                 result_metrics.update({f'mu_step_{k}_loss_sum': 0.0 for k in range(actions.shape[1] + 1)})
+                result_metrics.update({'mu_recurrent_' + key: 0.0 for key in current if key.endswith('_sum')})
+                result_metrics['mu_recurrent_samples_sum'] = 0.0
             else:
                 for key, value in current.items():
                     # Report recurrent totals per root, with explicit names.
                     # Ordinary accuracy/weight/sample metrics keep root semantics.
                     if key.endswith('_sum'):
                         name = 'mu_recurrent_' + key
-                        result_metrics[name] = result_metrics.get(name, 0) + value.detach()
-                result_metrics['mu_recurrent_samples_sum'] = result_metrics.get('mu_recurrent_samples_sum', 0) + len(step.rows)
+                        result_metrics[name] = result_metrics[name] + value.detach()
+                result_metrics['mu_recurrent_samples_sum'] += len(step.rows)
             result_metrics[f'mu_step_{index}_loss_sum'] = current['loss_sum'].detach()
             loss = current['loss_sum']
             contribution = loss if index == 0 else scale_gradient(loss, 1/actions.shape[1])
