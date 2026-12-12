@@ -98,11 +98,35 @@ def execute(argv, log, *, lock_fd=None, stopping=None):
             raise RuntimeError(f'Source stage exited with {code}; see {log}')
 
 
-def checkpoint_progress(path):
+def _learner_progress(path):
     import torch
-    checkpoint = torch.load(path, map_location='cpu', weights_only=False)
-    return (int(checkpoint['train_state']['global_step_samples']),
-            int(checkpoint['train_state']['export_cycle_counter']))
+    state = torch.load(path, map_location='cpu', weights_only=False)['train_state']
+    return int(state['global_step_samples']), int(state['export_cycle_counter']), state.get('epoch_cursor')
+
+
+def checkpoint_progress(path):
+    return _learner_progress(path)[:2]
+
+
+def _training_complete(samples, epoch, cursor, start, target, plan, batch_size):
+    """A synchronous file group commits its samples and epoch cleanup together."""
+    before = start['samples']
+    if not before <= samples <= target:
+        raise RuntimeError(f'Learner checkpoint has {samples} samples outside the planned range [{before}, {target}]')
+    if samples == target:
+        if epoch != start['epoch'] + int(target > before) or cursor is not None:
+            raise RuntimeError('Learner reached its sample target without the expected epoch cleanup')
+        return True
+    if epoch != start['epoch']:
+        raise RuntimeError('Learner advanced the epoch before completing the planned samples')
+    if cursor is None:
+        if samples != before:
+            raise RuntimeError('Partial learner checkpoint has no epoch cursor')
+    elif (cursor.get('files') != plan['files'] or cursor.get('batch_size') != batch_size or
+          cursor.get('subepoch') != 0 or cursor.get('epoch_batches') != cursor.get('batches') or
+          cursor.get('batches', -1) * batch_size != samples - before):
+        raise RuntimeError('Partial learner checkpoint disagrees with the synchronous file plan')
+    return False
 
 
 def published_games(data):
@@ -431,27 +455,37 @@ def _run_round(root, config, state, binary, lock_fd, progress, persist, stopping
         except OSError as error:
             print(f'WARNING: committed shuffle; scratch cleanup failed: {error}', file=sys.stderr, flush=True)
 
-    after, epoch = checkpoint_progress(checkpoint) if checkpoint.is_file() else (0, 0)
+    after, epoch, cursor = _learner_progress(checkpoint) if checkpoint.is_file() else (0, 0, None)
     if 'train_start' not in progress:
+        if after != state['total_samples'] or cursor is not None:
+            raise RuntimeError('Learner checkpoint disagrees with the last committed round')
         progress['train_start'] = {'samples': after, 'epoch': epoch}
         progress['training_plan'] = (plan_training(config, state['replay'], number,
             progress['sampling']['rows'], shuffle) if number > 0 else
             dict(train_steps=0, snapshot_batches=0, available_credit=0.0))
         persist()
-    before = progress['train_start']['samples']
-    target_samples = before + progress['training_plan']['train_steps'] * config.batch_size
-    if not done('train'):
-        if after < target_samples:
-            files_path = directory / 'epoch-files.json'
-            save_json(files_path, progress['training_plan']['files'])
-            stage('train', learner_command(root, config, stop_samples=target_samples, epoch_files=files_path))
-        finish('train')
-    after, epoch = checkpoint_progress(checkpoint) if checkpoint.is_file() else (0, 0)
-    if after != target_samples:
-        raise RuntimeError(f'Learner consumed {after - before} samples; planned {target_samples - before}')
-    expected_epochs = int(target_samples > before)
-    if epoch - progress['train_start']['epoch'] != expected_epochs:
-        raise RuntimeError('A trained round must complete exactly one learner epoch')
+    start, plan = progress['train_start'], progress['training_plan']
+    before = start['samples']
+    target_samples = before + plan['train_steps'] * config.batch_size
+    if not _training_complete(after, epoch, cursor, start, target_samples, plan, config.batch_size):
+        # A previous controller could mark a clean learner pause as finished.
+        # Never retrain underneath an already staged or published candidate.
+        pattern = f'round-{number:06d}-s*'
+        if (done('export') or done('gatekeeper') or
+                any((root / 'torchmodels_toexport').glob(pattern)) or any((root / 'models').glob(pattern))):
+            raise RuntimeError('Partial learner checkpoint after model publication')
+        if done('train'):
+            if not checkpoint.is_file():
+                raise RuntimeError('Cannot recover completed train marker without its checkpoint')
+            progress['done'].remove('train')
+            persist()
+        files_path = directory / 'epoch-files.json'
+        save_json(files_path, plan['files'])
+        stage('train', learner_command(root, config, stop_samples=target_samples, epoch_files=files_path))
+        after, epoch, cursor = _learner_progress(checkpoint) if checkpoint.is_file() else (0, 0, None)
+        if not _training_complete(after, epoch, cursor, start, target_samples, plan, config.batch_size):
+            raise RuntimeError(f'Learner consumed {after - before} samples; planned {target_samples - before}')
+    finish('train')
 
     # Publish only after the complete file group and source epoch cleanup.
     # Resume training from the full optimizer/Lookahead/SWA checkpoint.
