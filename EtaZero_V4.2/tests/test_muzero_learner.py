@@ -20,7 +20,7 @@ from katago.train.metrics_pytorch import Metrics
 from katago.train.muzero_training import unroll_loss
 from test_muzero_model import make_model, batch_for, metric_options, component_config, limited_cpu_threads
 from katago.train.muzero_model import MuZeroConfig, MuZeroModel
-from test_muzero_data import raw_data, shuffle_source, load
+from test_muzero_data import raw_data, shuffle_source, side_source, load
 
 
 def test_forward_preserves_gradients_and_root_sample_clock():
@@ -48,6 +48,33 @@ def test_forward_preserves_gradients_and_root_sample_clock():
             torch.testing.assert_close(actual.grad, expected.grad, rtol=0, atol=0)
     assert set(wrapper.state_dict()) == set(model.state_dict())
     assert len(list(wrapper.parameters())) == len(list(model.parameters()))
+
+    from collections import defaultdict
+    from io import StringIO
+    from katago.train.metrics_logging import accumulate_metrics, log_metrics
+
+    wrapper.zero_grad(set_to_none=True)
+    active[:, 1:] = False
+    side = wrapper((root, targets, torch.full_like(actions, -1), active),
+                   metrics_fn=Metrics(1, model.prediction).metrics_dict_batchwise,
+                   metric_options=metric_options(True))
+    side['loss_sum'].backward()
+    assert all(p.grad is None for p in model.dynamics.parameters())
+    expected_keys = {'mu_recurrent_' + k for k in logs[0] if k.endswith('_sum')} | {'mu_recurrent_samples_sum'}
+    for batch in (side, metrics):
+        assert {k for k in batch if k.startswith('mu_recurrent_')} == expected_keys
+    assert all(side[k] == 0 for k in expected_keys)
+    sums, weights = defaultdict(float), defaultdict(float)
+    for batch, weight in [(side, 0.), (metrics, 1.), (side, 1.)]:
+        values = learner.detensorify_metrics(batch)
+        accumulate_metrics(sums, weights, values, 3, decay=1., new_weight=weight)
+        stream = StringIO()
+        log_metrics(sums, weights, values, stream)
+        record = json.loads(stream.getvalue())
+        if not weight:
+            assert 'mu_recurrent_samples' not in record
+    assert record['mu_recurrent_samples'] == .5
+    assert record['mu_recurrent_loss'] == pytest.approx(metrics['mu_recurrent_loss_sum'].item() / 6)
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
@@ -174,6 +201,62 @@ def run_cli(arguments, log, env):
         result = subprocess.run([sys.executable, *map(str, arguments)], cwd=ROOT, env=env,
                                 stdout=output, stderr=subprocess.STDOUT, timeout=600)
     assert result.returncode == 0, log.read_text()[-12000:]
+
+
+def test_side_only_resume_and_validation_log_failure(raw_data, tmp_path):
+    output = shuffle_source(side_source(raw_data, tmp_path), tmp_path, steps=2,
+                            rows_per_file=1000, files_per_bucket=1)
+    data = tmp_path / 'data'
+    for split in ('train', 'val'):
+        shutil.copytree(output, data / split)
+        metadata = data / (split + '.json')
+        shutil.copyfile(output.with_suffix('.json'), metadata)
+        assert json.loads(metadata.read_text())['muzero_weight_mean'] is None
+    config = tmp_path / 'model.json'
+    config.write_text(json.dumps(asdict(make_model('renju', pos_len=5).network_config)))
+    train = tmp_path / 'train'
+    command = [ROOT / 'python/train.py', '-traindir', train, '-datadir', data, '-muzero-config', config,
+               '-pos-len', '5', '-batch-size', '4', '-samples-per-epoch', '16', '-use-adamw',
+               '-max-epochs-this-instance', '1', '-no-compile', '-no-export', '-no-longterm-checkpoints',
+               '-quit-if-no-data']
+    env = dict(os.environ, OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
+    if env.get('ETAZERO_GPU_TESTS') == '1':
+        command.append('-use-fp16')
+    else:
+        env['CUDA_VISIBLE_DEVICES'] = ''
+    checkpoint = train / 'checkpoint.ckpt'
+    run_cli([*command, '-stop-at-samples', '4'], tmp_path / 'pause.log', env)
+    paused = load_checkpoint(checkpoint)
+    assert paused['train_state']['epoch_cursor']['batches'] == 1
+    assert paused['train_state']['global_step_samples'] == 4
+    val = train / 'metrics_val.json'
+    val.unlink()
+    val.symlink_to('/dev/full')
+    log = tmp_path / 'resume.log'
+    run_cli(command, log, env)
+    assert 'Cannot write metric log' in log.read_text()
+    saved = load_checkpoint(checkpoint)
+    assert saved['train_state']['global_step_samples'] == 16
+    assert saved['train_state']['export_cycle_counter'] == 1
+    assert 'epoch_cursor' not in saved['train_state']
+    assert saved['last_val_metrics']['sums']['mu_recurrent_samples_sum'] == 0
+    assert saved['last_val_metrics']['weights']['mu_recurrent_samples_sum'] == 16
+    assert set(saved['metrics_log_offsets']) == {'metrics_train.json'}
+    assert bool(saved['learner_runtime']['scaler']) == (env.get('ETAZERO_GPU_TESTS') == '1')
+    val.unlink()
+
+    # Checkpoint writes remain fatal even when log failures are tolerated.
+    previous = checkpoint.read_bytes()
+    blocked = train / 'checkpoint.ckpt.tmp'
+    blocked.mkdir()
+    result = subprocess.run([sys.executable, *map(str, command)], cwd=ROOT, env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode != 0 and 'torch.save(state_dict' in result.stderr
+    assert checkpoint.read_bytes() == previous
+    blocked.rmdir()
+    run_cli(command, tmp_path / 'retry.log', env)
+    assert load_checkpoint(checkpoint)['train_state']['global_step_samples'] == 32
+    assert json.loads(val.read_text().splitlines()[-1])['mu_recurrent_samples'] == 0
 
 
 @pytest.mark.parametrize('device,optimizer,compiled,game', [
