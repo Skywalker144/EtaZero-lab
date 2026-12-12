@@ -30,6 +30,13 @@ def _session_budget(parameters):
     return dict(budget_type='visits', budget_value=500)
 
 
+def _validate_budget(payload, parameters):
+    algorithm = payload.get('parameters', {}).get('rootSearchAlgorithm')
+    gumbel = parameters.get('useGumbel') in (True, 'true') if algorithm is None else algorithm == 'gumbel'
+    if payload['mode'] == 'play' and payload['budget_type'] == 'time' and gumbel:
+        raise ValueError('Gumbel requires a finite maxVisits or maxPlayouts budget')
+
+
 def _new_game_setup(session, payload, previous):
     game = session.state
     rule = payload.get('rules')
@@ -99,6 +106,9 @@ class App:
             if self.closed:
                 raise Conflict('The workbench has closed')
             if operation == 'stop':
+                if payload.get('game_id') == self.state['game_id'] and self.state['phase'] == 'analyzed':
+                    self._publish(analysis_enabled=False, phase='idle')
+                    return deepcopy(self.state)
                 if (payload.get('game_id') != self.state['game_id'] or
                         self.state['phase'] not in ('thinking', 'analyzing', 'opening', 'stopping')):
                     raise Conflict('There is no active search or opening generation for this game')
@@ -145,6 +155,8 @@ class App:
                 if run['config'] is None:
                     raise ValueError('The selected run needs a native gtp.cfg')
                 payload['_model'], payload['_config'] = deepcopy(model), run['config']
+                if operation == 'apply' and self.state['selected_model'] and self.state['selected_model']['id'] == model['id']:
+                    _validate_budget(payload, self.state['parameters'])
             elif operation == 'play':
                 if not game or finished or (self.state['mode'] == 'play' and game['currentPlayer'] != self.state['human']):
                     raise Conflict('A human move is not available in this position')
@@ -200,11 +212,16 @@ class App:
         def report(_):
             if not token.is_set():
                 self._publish(token=token, progress=True, analysis=self.session.analysis_snapshot())
-        self.session.search(continuous=continuous, play=play, cancelled=token, on_report=report)
+        result = self.session.search(continuous=continuous, play=play, cancelled=token, on_report=report)
+        if continuous and not result['stopped']:
+            # Publish the final report and completed phase together in _perform.
+            return True
         self._publish(token=token, **self.session.snapshot())
+        return False
 
     def _perform(self, operation, payload, token):
         candidate = None
+        completed = False
         try:
             if token.is_set():
                 return
@@ -257,6 +274,7 @@ class App:
                             options['rules'] = rules
                     candidate = Session(payload['_config'], payload['_model']['path'], binary=self.binary,
                                         human_model=self.human_model, **options)
+                    _validate_budget(payload, candidate.parameters)
                     if not reset:
                         old, new = self.session.snapshot(), candidate.snapshot()
                         def comparable(value):
@@ -335,8 +353,13 @@ class App:
             if token.is_set():
                 return
             if self.session is not None and self.state['analysis_enabled'] and not self.session.finished:
-                self._publish(token=token, busy=False, phase='analyzing')
-                self._search(token, continuous=True)
+                previous = self.session.analysis_snapshot()
+                if (operation in ('refresh', 'diagnose', 'apply', 'configure') and previous and
+                        previous['status'] == 'complete' and previous['ply'] == len(self.session.history) - 1):
+                    completed = True
+                else:
+                    self._publish(token=token, busy=False, phase='analyzing')
+                    completed = self._search(token, continuous=True)
             elif (self.session is not None and self.state['mode'] == 'play' and
                   self.session.state['currentPlayer'] == self.state['human'] and not self.session.finished):
                 self.session.start_pondering()
@@ -349,9 +372,12 @@ class App:
             with self.condition:
                 self.preparing = None
                 if not self.closed and token is self.cancelled:
-                    self._publish(token=token, busy=False,
-                                  phase='error' if self.state['error'] else 'idle',
-                                  stop_requested=False, analysis_enabled=False)
+                    keep_analysis = completed and not token.is_set()
+                    final = dict(analysis=self.session.analysis_snapshot()) if completed else {}
+                    phase = 'analyzed' if keep_analysis else 'idle'
+                    self._publish(token=token, progress=keep_analysis, busy=False,
+                                  phase='error' if self.state['error'] else phase,
+                                  stop_requested=False, analysis_enabled=keep_analysis, **final)
 
     def close(self):
         with self.condition:
