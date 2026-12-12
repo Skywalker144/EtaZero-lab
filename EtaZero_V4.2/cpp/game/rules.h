@@ -31,6 +31,10 @@ struct Rules {
   static const int SCORING_AREA = 0;
   static const int SCORING_TERRITORY = 1;
   int scoringRule;
+  // Long cycles can end with no result under simple ko or during territory encore.
+  bool allowsNoResult() const {
+    return isGo() && (koRule == KO_SIMPLE || scoringRule == SCORING_TERRITORY);
+  }
 
   static const int TAX_NONE = 0;
   static const int TAX_SEKI = 1;
