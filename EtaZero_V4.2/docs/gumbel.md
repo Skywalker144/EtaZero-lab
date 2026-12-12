@@ -4,7 +4,11 @@
 
 ## 搜索与目标
 
-根搜索每次从新树开始。第一次 NN 评估计入来源的根访问与 playout 计数，因此 `min(maxVisits,maxPlayouts) - 1` 是可分配给根动作的预算；搜索倍率和 pondering 使用对应的有效上限。根动作按 Mctx 的 considered-visit 序列进行 sequential halving，评分为 `log(prior) + Gumbel + completed-Q`。
+每次根搜索都从新树开始。Gumbel 要求 `1 ≤ min(maxVisits, maxPlayouts) < 2^50`。任一上限有限即可，单独配置 `maxTime` 会被拒绝。引擎先检查原始预算，再检查乘以正的有限 `searchFactor` 并向上取整后的预算，两者都须在上述范围。第一次 NN 评估消耗一次根访问和一次 playout，其余配额分给根动作。根动作按 Mctx 的 considered-visit 序列进行 sequential halving，评分为 `log(prior) + Gumbel + completed-Q`。
+
+GTP 启用 `ponderingEnabled` 时，后台搜索还须单独给出有限的 `maxVisitsPondering` 或 `maxPlayoutsPondering`。未启用时保留默认上限。动态参数按合并后的配置校验，拒绝后沿用旧值。JSON analysis 在合并 `overrideSettings` 和请求顶层 `maxVisits` 后、各 turn 入队前校验。
+
+GTP 持续分析在每个根上以倍率 1 执行一次有界搜索。即使在首次周期报告之前自然结束，也会发出末帧。只有一次访问时，文本可报告零访问候选，JSON 的 `moveInfos` 保留空列表。会话保持打开直至下一条输入，详见 [Web 工作台](web.md)。
 
 completed Q 在已访问动作上使用来源子节点效用统计；未访问动作使用原始 NN 价值与已访问动作的先验加权 Q 混合。混合权重使用已完成的访问次数，再按配置进行节点内 min/max 缩放和 `(cVisit + maxVisits) * cScale` 缩放。价值转换到父节点行动方视角，待完成访问不进入 Q 混合。运算在合法/允许动作域上进行，棋盘外点和非法 pass 槽等不参与 min/max；来源数值对照也使用相同动作域。
 
@@ -18,7 +22,9 @@ completed Q 在已访问动作上使用来源子节点效用统计；未访问�
 
 根配额由独立的预约、完成和取消计数管理，避免多个搜索线程重复领取同一配额。跨 considered-visit 层级前等待当前在途访问完成；失败的树展开释放预约后重试。停止信号和棋钟可提前结束搜索，已发出的访问完成后收束；此时结果使用实际完成次数，不声称完成了原计划的所有淘汰阶段。
 
-根选择绕过 PUCT forced playout、根 FPU、LCB 出手奖励和策略目标修剪。根噪声使用 Gumbel；`rootNoiseEnabled=false` 时关闭该噪声，不叠加 Dirichlet 或根策略温度。hint 的先验调整及允许动作掩码仍生效。节点、批量 evaluator、虚拟损失、结果统计、uncertainty、noise pruning 和 SVB 继续沿用来源实现；选择 PUCT 非根时，其原有选择路径保持不变。因此这里是 KataGo 统计上的 Gumbel 扩展，不是整个 Mctx 搜索器的逐位复制。
+根选择绕过 PUCT forced playout、根 FPU、LCB 出手奖励和策略目标修剪。根噪声使用 Gumbel；`rootNoiseEnabled=false` 时关闭该噪声，不叠加 Dirichlet 或根策略温度。hint 的先验调整及允许动作掩码仍生效。节点、批量 evaluator、虚拟损失、结果统计、uncertainty 和 SVB 继续沿用来源实现。
+
+KataGo 的 noise pruning 按子节点存储顺序累积先验与效用，假设高先验动作通常先展开。Gumbel 的展开顺序受采样和淘汰配额影响。为避免同一组子节点因排列不同而得到不同的修剪权重，Gumbel 根和采用 Gumbel 的非根跳过此步骤。混合模式的 PUCT 非根与纯 PUCT 仍遵循 `useNoisePruning`。统计回传、分析中的 `weightFactor` 和浅层短期误差使用相同规则。`valueWeightExponent` 的行为不变。
 
 未启用 HumanSL 最终策略混合时，分析报告的根选择权重表示完成的边访问次数，LCB 只供诊断；SH 模式把当前胜出动作列为首项，并使根 PV 首手与其一致。启用混合时报告混合后的选择权重，边访问字段仍是实际计数。根结果直接报告节点汇总值，不再用 PUCT 根修剪重算。PUCT 非根报告沿用来源选择值；Gumbel 非根报告已展开动作的改进策略，并在启用时应用来源 HumanSL 混合，不加 LCB 选点奖励。稠密训练策略通过独立接口产生，避免破坏来源报告数组与已分配子节点的对应关系。
 
@@ -46,7 +52,7 @@ Gumbel 按约定使用 fresh tree，每次 `beginSearch` 都清树，`makeMove` 
 
 ## Visit-cap 对手建模
 
-普通和 MuZero 的 Gumbel 搜索支持来源 `visitCapContempt` 的非根路径。受限方的节点达到阈值时，沿用来源逻辑保存子节点权重分布；随后使用来源的分布欠额公式匹配快照，优先于 PUCT、Gumbel 非根和 HumanSL 探索。虚拟损失、并行发布和当前子节点价值的回传保留来源实现。快照固定访问分配，不冻结子节点价值；noise pruning、uncertainty 和 value weighting 的相关影响仍按来源配置生效。
+普通和 MuZero 的 Gumbel 搜索支持来源 `visitCapContempt` 的非根路径。受限方的节点达到阈值时，沿用来源逻辑保存子节点权重分布；随后使用来源的分布欠额公式匹配快照，优先于 PUCT、Gumbel 非根和 HumanSL 探索。虚拟损失、并行发布和当前子节点价值的回传保留来源实现。快照固定访问分配，不冻结子节点价值；uncertainty 和 value weighting 仍按来源配置生效，noise pruning 按上述节点算法决定。
 
 `visitCapContemptPla` 省略时限制当前搜索服务方的对手；常规搜索的服务方为根行动方，ponder 则延续上次服务方，尚无记录时假定为根的对手。也可用原生字段显式指定 B／W。因此同一配置在不同执色或 ponder 下可能限制到根节点。
 
