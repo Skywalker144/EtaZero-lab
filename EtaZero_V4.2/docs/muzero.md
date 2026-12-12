@@ -34,6 +34,8 @@ prediction 只读取 latent。目录配置的 `prediction_blocks` 默认 0，对
 
 来源 `shuffle.py -muzero-unroll-steps K` 在加载 raw shard 时展开 K 步目标，再与根数组一起使用来源的窗口、keep 比例、同一排列、分桶、合并及多 wave 流程。改变 K 不需要重新采样原始对局。选定文件窗口后、起点 keep 采样前，按 game hash 去重计算真实主线位置的平均未取整权重；均值和 K 写入来源 snapshot JSON。根已由 multiplicity 加权，不能再次乘主线采样权重；真实未来步乘自己的未取整权重除以该窗口均值，再保留来源 `trainingWeight`。终局和截断末状态不计入均值，side 也不计入主线均值。
 
+窗口内所有根的 `muZeroRootNC[:, 1]` 都为 `-1` 时，`train.json` 或 `val.json` 中的 `muzero_weight_mean` 写入 `null`。读取和续训时，这类窗口的所有未来步都必须为 `INACTIVE`。只要存在主线根，窗口均值就必须有限且为正。`mu_recurrent_*` 按全部根取平均，纯 side batch 贡献零项并计入分母。
+
 side position 只在根有效。其主价值来自分支自身的搜索，原对局触及手数上限时仍参与训练。主线的真实终局使用终局四结果延伸吸收态，按每步执色交换 W/L，D/NR 不变；策略为静态动作域均匀分布，Q/visits 为零，未来棋盘沿用终局棋盘并翻转视角。吸收态动作由 reader 在每次消费时从根的静态域采样，包含 Go pass，不使用真实终局合法性裁剪。手数截断只展开到最后观测状态：该末状态保留 TD 末端目标，屏蔽不存在的 policy、终局及空间辅助监督，后续步骤不进入 dynamics 或 BatchNorm。Go 真实步骤的来源手数上限裁定标签不因此改变，但人工裁定不会被当作真实终局延伸。
 
 `read_npz_muzero_data` 复用来源有序文件预取，按每文件整 batch 消费并丢弃不足一 batch 的尾部，根特征在预取线程解包。future 目标保持紧凑存储，到 batch 消费时转为训练张量。根、所有动作和 future 目标使用同一次来源对称采样，Hex 只使用恒等/180°，象棋只使用恒等/物理左右镜像；Go 与象棋的历史 dropout 只应用于根，象棋复用普通 reader 的七帧历史遮蔽及可见帧数更新。象棋吸收态动作从完整 2086 联合动作域采样。RNG 由 learner 持有并保存到 checkpoint，预取线程不推进它。普通 AlphaZero reader 明确拒绝 MuZero 文件。
