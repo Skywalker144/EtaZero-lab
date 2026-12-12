@@ -215,7 +215,7 @@ void PlayUtils::initializeGameUsingPolicy(
     pla = getOpp(pla);
 
     //Rarely, playing the random moves out this way will end the game
-    if(doEndGameIfAllPassAlive)
+    if(doEndGameIfAllPassAlive && !hist.isGameFinished)
       hist.endGameIfAllPassAlive(board);
     if(hist.isGameFinished)
       break;
