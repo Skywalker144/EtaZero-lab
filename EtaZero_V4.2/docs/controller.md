@@ -75,7 +75,7 @@ V4 逐轮控制器当前仅生成 `train/` 和 `train.json`，没有接入可选
 
 `gatekeeper_config` 指定独立的原生 gatekeeper 配置，相对声明它的运行配置文件解析；省略时直接接受候选。该配置拥有 `numGamesPerGating`、比赛搜索预算、搜索算法、执色配对、开局、认输和推理设置，参考来源 [gatekeeper1.cfg](../cpp/configs/training/gatekeeper1.cfg)。控制器只指定模型目录、棋类和 MuZero 模型族，不用 selfplay 的搜索配置覆盖比赛配置。`gatekeeper_required_win_prop` 控制来源接受阈值，缺省 0.5。
 
-首个训练模型直接接受，建立训练基准；MuZero 的零样本初始 bundle 不作为这一轮的门控对手。之后候选与当前 accepted 模型比赛。来源 `MatchPairer` 的执色轮次与随机配对、`GameRunner`、点数阈值、提前胜负判定和候选胜平规则保留。D 与 NR 分别报告，两者各计半分。Go 保留来源规则计分收尾；非围棋超过手数上限且尚未规则终局时明确失败，不把该局变成和棋、NR 或用围棋计分裁定。
+首个训练模型直接接受，建立训练基准；MuZero 的零样本初始 bundle 不作为这一轮的门控对手。之后候选与当前 accepted 模型比赛。来源 `MatchPairer` 的执色轮次与随机配对、`GameRunner`、点数阈值、提前胜负判定和候选胜平规则保留。D 与 NR 分别报告。D 双方各得半分。NR 时白方得 `(1 + noResultUtilityForWhite) / 2` 分，黑方得其余分数。[Elo 拟合](evaluation.md)中 D 与 NR 均按半分处理。Go 保留来源规则计分收尾；非围棋超过手数上限且尚未规则终局时明确失败，不把该局变成和棋、NR 或用围棋计分裁定。
 
 候选被拒绝时，learner checkpoint、训练计数、SWA 和训练额度继续推进，下一轮 selfplay 继续使用旧 accepted 模型。没有就绪候选的轮次不导出或比赛。`models/` 保存所有不可变的导出候选，是否用于 selfplay 由 `state.json` 的 `accepted_model` 决定；不能按最新文件时间猜测接受结果。
 
@@ -99,11 +99,13 @@ V4 逐轮控制器当前仅生成 `train/` 和 `train.json`，没有接入可选
 
 AlphaZero 与 MuZero 共用此流程。MuZero manifest 和三个组件以整个目录为发布单位；初始化 checkpoint 单独保留，不会被训练 checkpoint 的后续原子替换改变。原始自对弈 shard、历史模型与先前尝试日志均保留。
 
+有训练额度的轮次只有在 checkpoint 的样本数恰好达到目标、epoch 增加 1 且游标已清除时，控制器才确认训练完成。若只有 learner 收到停止信号并在中途保存退出，控制器会报告本轮未完成。重新运行时，文件计划与游标一致且尚未生成候选的轮次可以继续。样本数与 epoch 进度矛盾时，控制器停止并报告错误。
+
 恢复不会保存或重建自对弈进程的内存状态：在途对局、尚未写出的行、fork 队列、搜索树及其 RNG 会丢失，重新启动后产生新对局。已发布行来自已经结束的对局，目标不会被改成虚假的部分对局目标；MuZero shard 保留所引用位置的完整轨迹。同一游戏跨多个 shard 时只计一次。被中断尝试中没有留下任何训练行的游戏无法从 NPZ 计数，可能额外补产；正常完成的原生回执则包含零训练行游戏的额度完成情况。故恢复保证已发布数据可继续使用，不承诺精确重演中断前的自对弈过程或恢复全部 buffered rows。
 
 同步 learner 在完整 epoch 和正常停止边界保存，不逐 batch 写 checkpoint。单设备 learner 收到 SIGINT/SIGTERM 后完成当前 batch 的更新、AMP 跳步、Lookahead/SWA 和游标推进再保存；若已到 epoch 末尾则完成该 epoch 的收尾。异常或强杀退出后，最后一次保存以来的内存更新需要重做。完整 checkpoint 保存模型、optimizer、Lookahead slow 权重与同步计数、SWA 及累计余量、LR/brenorm 更新时钟、本轮文件计划与已消费游标，以及训练／验证 reader RNG、Python/NumPy/Torch RNG、实际 learner CUDA 设备 RNG 和 AMP scaler。独立 learner 和控制器均凭未完成的 epoch 游标恢复快照，跳过已消费 batch，并继续使用保存的增强随机数状态。单设备完整续训要求相同的优化器、Lookahead 开关、设备类型和 AMP scaler 模式。未完成的 epoch 还要求使用保存游标时的单设备 batch size。完整 epoch 后，独立 learner 会重新核对目录中的训练文件，允许使用新的 batch size；同一目录、同一数据行窗口沿用原训练额度。只有权重的文件可以通过 `-initial-weights` 启动新运行。未完成轮次的 shuffle 快照保留至该轮提交，之后按上述快照回收策略管理。
 
-checkpoint 同时保存原生训练／验证指标日志的字节位置。恢复时将该位置之后的旧记录区间记入 `train/metrics_recovery.jsonl`，绘图排除这些已回退更新的观测，原始日志保留不变。已有 checkpoint 缺少日志位置时，按其已保存样本数筛除此前日志中的超界更新，同样本数的验证记录保守留空。指标与模型恢复分开处理，不从日志恢复 optimizer，也不因丢弃作废指标而扣除已花掉的时间。
+checkpoint 同时保存可用的训练／验证指标日志字节位置。训练日志或指标流发生 I/O 错误时会发出警告，其他日志和 checkpoint 仍可提交。恢复时将已保存位置之后的旧记录区间记入 `train/metrics_recovery.jsonl`，绘图排除这些已回退更新的观测，原始日志保留不变。已有 checkpoint 缺少日志位置时，按其已保存样本数筛除此前日志中的超界更新，同样本数的验证记录保守留空。指标与模型恢复分开处理，不从日志恢复 optimizer，也不因丢弃作废指标而扣除已花掉的时间。
 
 为保存普通 AlphaZero reader 的增强随机流，单设备 learner 也持有训练／验证两个 generator 并传入 reader；增强的抽样分布和执行位置保留，不再每次打开 reader 时从系统熵重新播种。MuZero 同样使用独立的训练／验证流。导出专用的 `skip_optimizer` checkpoint 没有完整 optimizer/runtime，不能替代同目录续训 checkpoint。不承诺跨设备、库版本或非确定性 CUDA 路径逐位一致。
 
