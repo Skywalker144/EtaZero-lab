@@ -1229,7 +1229,10 @@ if __name__ == '__main__':
     if muzero_unroll_steps:
         from katago.train.muzero_data import replay_weight_mean
         muzero_weight_mean = replay_weight_mean([path for path, _ in desired_input_files])
-        print("MuZero replay mean main-position weight: %s" % muzero_weight_mean, flush=True)
+        if muzero_weight_mean is None:
+            print("MuZero replay contains only side roots, no future weights to normalize", flush=True)
+        else:
+            print("MuZero replay mean main-position weight: %s" % muzero_weight_mean, flush=True)
 
     approx_rows_to_keep_after_md5 = num_rows_in_desired_files * keep_prob
 
