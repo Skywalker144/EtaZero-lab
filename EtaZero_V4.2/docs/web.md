@@ -50,7 +50,9 @@ GTP 是交互推理入口，正式 `match/autoelo` 仍使用独立比赛配置�
 
 诊断快照附带其局面、会话手数和实际命令。落子后保留原快照并标明局面差异；可以定位回看，需分支到当前局面后才能对历史位置重新推理。悔棋或原生参数修改清除诊断，创建新会话也不沿用旧模型结果。持续分析中请求诊断时，控制器先停止并读完旧搜索响应，执行有限的原生命令，再恢复持续分析。诊断不清除已有搜索树；原生 raw-NN 的跳过缓存读取和写入缓存行为照常保留，不能把它理解为完全不影响推理缓存的纯内存查询。
 
-人机模式可设置人类先后手、后台 pondering，以及每手新增 visits、总 visits 或思考时间。新增 visits 使用原生 `maxPlayouts`，总 visits 使用 `maxVisits` 并包含复用的根访问，时间使用 `maxTime`；未选用的预算解除限制，来源搜索倍率及并行搜索语义仍然生效。Gumbel 的顺序淘汰配额由访问上限计算；只限制时间时可能在完成淘汰前中止，不等同于已知访问预算的完整顺序淘汰。后台思考在等待人类落子时启动，使用配置中的 pondering 上限。Gumbel 每次搜索使用新树，MuZero 不跨真实落子复用 latent 树，因此 pondering 不保证为下一手保留树访问，详见 [Gumbel](gumbel.md) 和 [MuZero](muzero.md)。
+人机模式可设置人类先后手和每手预算。新增 visits 使用原生 `maxPlayouts`，总 visits 使用 `maxVisits` 并包含复用的根访问，PUCT 也可单用 `maxTime` 限制思考时间。Gumbel 必须选择有限的新增或总 visits，页面禁用已连接 Gumbel 模型的纯时间选项，引擎也会拒绝纯时间配置。棋钟仍可提前终止有界搜索。
+
+后台思考在等待人类落子时启动。Gumbel 开启 pondering 前须在配置中设置有限的 `maxVisitsPondering` 或 `maxPlayoutsPondering`，单独设置 `maxTimePondering` 不足以确定淘汰配额。关闭时无需设置。Gumbel 每次搜索使用新树，MuZero 不跨真实落子复用 latent 树，因此 pondering 不保证为下一手保留树访问，详见 [Gumbel](gumbel.md) 和 [MuZero](muzero.md)。
 
 键盘支持 `A` 开关分析、`S` 单步、`U` 悔棋、`Esc` 停止搜索、左右键回看、`Home` 初始局面和 `End` 当前局面。刷新页面保留服务端棋局，多个标签页共享一个会话；主题与手数显示保存在浏览器。
 
@@ -139,7 +141,9 @@ kata-search_analyze_cancellable B 25 json true pvVisits true noResultValue true
 
 ## 传输、取消与验证
 
-`GtpProcess` 使用原生请求编号与 GTP 空行边界，每次只允许一个外层命令消费输出。持续快照经回调交付，只保留最后一份，不无限累计历史报告；持续分析停止并读完响应后，再调用原生 `kata-get-analysis` 获取最终树，避免把停止前的周期报告误标为最终访问数。当前实现的回调不可重入执行另一个命令。另一个线程或报告回调可调用 `stop()`，它发送来源支持的空行，打断持续分析或 cancellable 搜索并完整读完原响应。停止本身没有额外响应，不会污染下一条命令。
+GTP 的 `kata-analyze` 和 `lz-analyze` 仍由下一条输入（包括空行或 `stop`）结束响应。PUCT 持续搜索直到停止。Gumbel 每个根只执行一次有界搜索，在周期报告线程退出后发出末帧。即使首个报告间隔尚未到达也会发送。`kata-analyze ... json true` 的自然结束帧额外携带 `isDuringSearch: false`，外层读取该标记后按普通原生分析格式展示报告。
+
+`GtpProcess` 使用请求编号与空行边界，同时只允许一个命令读取输出。收到 Gumbel 完成标记后，外层发送空行并按正常超时读完分隔符，随后没有待处理的 GTP 读取。页面从 `analyzing` 切换到 `analyzed`，保留末帧和 `analysis_enabled=true`。落子、悔棋或改变搜索参数后在新根重新分析。此时暂停会保留末帧并关闭自动分析。若在搜索中途停止，外层读完响应后通过 `kata-get-analysis` 核查已有报告的最终树。回调不可重入执行另一条命令，但可以从回调或其他线程调用 `stop()` 发送空行。停止本身没有额外响应。
 
 原生拒绝命令会抛出 `GtpError`，进程可继续使用。响应超时、协议损坏或回调失败后关闭该进程，避免将未读完的旧响应交给新命令；超时按等待下一行的时间计算，持续收到报告的分析不会因总运行时间而超时。空闲或已经退出的进程不会收到取消输入。
 
