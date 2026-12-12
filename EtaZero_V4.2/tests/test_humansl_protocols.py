@@ -180,7 +180,7 @@ def test_secondary_live_focus_cancel_ponder_and_clock(tmp_path, gumbel):
     human = model_for(tmp_path/'human-go', 'go', True, width=8)
     options = options_for('go', gumbel, True)
     config = gtp_config(tmp_path/'gtp.cfg', muzero=True, gumbel=gumbel, random=False,
-        maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true',
+        maxVisits=1000000000, maxTime=100, lagBuffer=0, ponderingEnabled='true', maxVisitsPondering=256,
         humanSLPlaExploreProbWeightful=.3, humanSLOppExploreProbWeightless=.2, **options)
     check_live_gtp(config, primary, tmp_path/'gtp-live.log', human)
 
