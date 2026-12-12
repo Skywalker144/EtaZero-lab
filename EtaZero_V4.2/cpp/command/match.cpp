@@ -142,7 +142,13 @@ int MainCmds::match(const vector<string>& args) {
     json identity = {{"resolved_config",cfg.getAllKeyVals()},
                      {"extension_config",quotaIndependent.getAllKeyVals()}};
     if(MatchResults::scoresGoMoveLimit(cfg)) identity["go_move_limit_scoring"] = true;
-    if(printPlayerSettings) identity["search_strategies"] = matchStrategies(cfg);
+    try {
+      if(printPlayerSettings) identity["search_strategies"] = matchStrategies(cfg);
+    }
+    catch(const ConfigParsingError& error) {
+      cerr << error.what() << endl;
+      return 1;
+    }
     cout << identity.dump() << endl;
     return 0;
   }
@@ -190,7 +196,14 @@ int MainCmds::match(const vector<string>& args) {
   logger.write(string("Git revision: ") + Version::getGitRevision());
 
   //Load per-bot search config, first, which also tells us how many bots we're running
-  vector<SearchParams> paramss = Setup::loadParams(cfg,Setup::SETUP_FOR_MATCH);
+  vector<SearchParams> paramss;
+  try {
+    paramss = Setup::loadParams(cfg,Setup::SETUP_FOR_MATCH);
+  }
+  catch(const ConfigParsingError& error) {
+    cerr << error.what() << endl;
+    return 1;
+  }
   assert(paramss.size() > 0);
   const vector<SearchParams> localPairParams = paramss;
   if(pairBatch) {
